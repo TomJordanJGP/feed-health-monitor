@@ -5,9 +5,17 @@ name: Notify Slack on failure
 # "if: failure()" step, because a step inside the failing job never runs when that
 # job times out or never starts. Manual cancels don't alert.
 #
+# The alert says why, so it can be triaged from Slack: the step that failed, the
+# run's error annotations (every "::error::" line and timeout notice; GitHub's
+# generic "exit code 1" is dropped), how many runs in a row have failed and when
+# the last success was. It reads these from the GitHub API and never posts raw
+# log text, so nothing else from the log reaches Slack.
+#
 # workflow_run fires only from this file on the default branch, and the names below
 # must match each watched workflow's "name:" exactly.
 # Secret: SLACK_WEBHOOK_URL (a Slack incoming webhook for the alerts channel).
+# This file is the same in jpd-refresh-scheduler, profile-matching and
+# feed-health-monitor apart from the list below: change them together.
 
 on:
   workflow_run:
@@ -15,7 +23,9 @@ on:
       - Feed health collector (hourly)
     types: [completed]
 
-permissions: {}
+permissions:
+  actions: read # the failed run's jobs, steps and earlier runs
+  checks: read  # the failed jobs' error annotations
 
 jobs:
   notify:
@@ -26,20 +36,107 @@ jobs:
       - name: Post to Slack
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           WORKFLOW: ${{ github.event.workflow_run.name }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           TRIGGER: ${{ github.event.workflow_run.event }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
         run: |
           if [ -z "$SLACK_WEBHOOK_URL" ]; then
             echo "::warning::Repository secret SLACK_WEBHOOK_URL is not set, so no Slack alert was sent."
             exit 0
           fi
-          text=":rotating_light: *<$RUN_URL|$WORKFLOW>* in \`$REPO\`: $CONCLUSION"
-          text+=$'\n'"Trigger: $TRIGGER · branch: $BRANCH · attempt $ATTEMPT"
+          # Every lookup below is best effort: if the API fails, the alert still goes
+          # out with whatever was found, never not at all.
+          esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+          case "$CONCLUSION" in
+            timed_out) verb="timed out" ;;
+            startup_failure) verb="couldn't start" ;;
+            *) verb="failed" ;;
+          esac
+          text=":rotating_light: *<$RUN_URL|$(printf '%s' "$WORKFLOW" | esc)>* $verb in \`$REPO\`"
+          if [ "$TRIGGER" != "schedule" ] || [ "$BRANCH" != "$DEFAULT_BRANCH" ]; then
+            [ "$TRIGGER" = "workflow_dispatch" ] && how="manual" || how="$TRIGGER"
+            text+=" _(${how} run on ${BRANCH})_"
+          fi
+
+          # Failed jobs, each with the first step that didn't succeed.
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" 2>/dev/null) \
+            || jobs='{"jobs":[]}'
+          failed=$(jq -r '
+            [.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")]
+            | (length > 1) as $many
+            | .[]
+            | [ .id,
+                ((if $many then .name + " › " else "" end)
+                 + (((.steps // []) | map(select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")) | first | .name)
+                    // "before any step ran")) ]
+            | @tsv' <<<"$jobs")
+
+          messages='[]'
+          while IFS=$'\t' read -r job_id step; do
+            [ -n "$job_id" ] || continue
+            text+=$'\n'"Failed step: $(printf '%s' "$step" | esc)"
+
+            # GitHub lists annotations newest first; reverse to read them in log order.
+            found=$(gh api --paginate "repos/$REPO/check-runs/$job_id/annotations" \
+                      --jq '[.[] | select(.annotation_level == "failure") | .message]' 2>/dev/null \
+                    | jq -s 'add // [] | reverse') || found='[]'
+            messages=$(jq -n --argjson a "$messages" --argjson b "$found" '$a + $b')
+          done <<<"$failed"
+
+          if [ "$CONCLUSION" = "startup_failure" ]; then
+            text+=$'\n'"• The workflow file is invalid or a required setting is missing, so no job started."
+          fi
+
+          # Up to 6 distinct messages, one line each.
+          bullets=$(jq -r '
+            map(gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; ""))
+            | map(select(test("^(Process completed with exit code [0-9]+\\.?|The operation was canceled\\.?)$") | not))
+            | reduce .[] as $m ([]; if index([$m]) then . else . + [$m] end)
+            | (length) as $n
+            | (.[:6] | map("• " + (if length > 400 then .[:400] + "…" else . end)))
+              + (if $n > 6 then ["• …and \($n - 6) more on the run page"] else [] end)
+            | .[]' <<<"$messages" | esc)
+          if [ -n "$bullets" ]; then
+            text+=$'\n'"$bullets"
+          elif [ "$CONCLUSION" != "startup_failure" ]; then
+            text+=$'\n'"• No error message was recorded: the run page has the log."
+          fi
+
+          # Failures in a row on this branch, and the last success before them.
+          runs=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+                   -f branch="$BRANCH" -f status=completed -F per_page=50 2>/dev/null) \
+            || runs='{"workflow_runs":[]}'
+          IFS=$'\t' read -r streak last_ok < <(jq -r --argjson n "$RUN_NUMBER" '
+            [.workflow_runs[] | select(.run_number <= $n and .conclusion != "cancelled" and .conclusion != "skipped")]
+            | (map(.conclusion == "success") | index(true)) as $i
+            | [ ($i // length), (if $i == null then "" else .[$i].updated_at end) ] | @tsv' <<<"$runs") || true
+          streak=${streak:-1}
+          [ "$streak" -ge 1 ] || streak=1
+          if [ "$streak" -eq 1 ]; then
+            track="First failure"
+          else
+            track="$streak failures in a row"
+          fi
+          if [ -n "${last_ok:-}" ]; then
+            hours=$(( ( $(date +%s) - $(date -d "$last_ok" +%s) ) / 3600 ))
+            if [ "$hours" -ge 48 ]; then ago="$(( hours / 24 ))d ago"; else ago="${hours}h ago"; fi
+            track+=" · last success $(date -u -d "$last_ok" '+%-d %b %H:%M UTC') ($ago)"
+          else
+            track+=" · no success in the last 50 runs"
+          fi
+          text+=$'\n'"$track"
+
+          printf '%s\n' "$text"
           jq -n --arg text "$text" '{text: $text}' \
             | curl --silent --show-error --fail-with-body \
                 -H 'Content-Type: application/json' --data @- "$SLACK_WEBHOOK_URL"
