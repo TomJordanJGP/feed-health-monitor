@@ -3,7 +3,8 @@ name: Notify Slack on failure
 # Posts to Slack when one of this repo's workflows fails, times out or can't start
 # (replacing GitHub's failure emails). A separate workflow rather than an
 # "if: failure()" step, because a step inside the failing job never runs when that
-# job times out or never starts. Manual cancels don't alert.
+# job times out or never starts. GitHub reports a job timeout as "cancelled", so
+# cancelled runs are checked for its timeout message: manual cancels don't alert.
 #
 # The alert says why, so it can be triaged from Slack: the step that failed, the
 # run's error annotations (every "::error::" line and timeout notice; GitHub's
@@ -29,7 +30,7 @@ permissions:
 
 jobs:
   notify:
-    if: contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
+    if: contains(fromJSON('["failure", "timed_out", "startup_failure", "cancelled"]'), github.event.workflow_run.conclusion)
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -57,16 +58,6 @@ jobs:
           # out with whatever was found, never not at all.
           esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
-          case "$CONCLUSION" in
-            timed_out) verb="timed out" ;;
-            startup_failure) verb="couldn't start" ;;
-            *) verb="failed" ;;
-          esac
-          text=":rotating_light: *<$RUN_URL|$(printf '%s' "$WORKFLOW" | esc)>* $verb in \`$REPO\`"
-          if [ "$TRIGGER" != "schedule" ] || [ "$BRANCH" != "$DEFAULT_BRANCH" ]; then
-            [ "$TRIGGER" = "workflow_dispatch" ] && how="manual" || how="$TRIGGER"
-            text+=" _(${how} run on ${BRANCH})_"
-          fi
 
           # Failed jobs, each with the first step that didn't succeed.
           jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" 2>/dev/null) \
@@ -81,6 +72,7 @@ jobs:
                     // "before any step ran")) ]
             | @tsv' <<<"$jobs")
 
+          text=""
           messages='[]'
           while IFS=$'\t' read -r job_id step; do
             [ -n "$job_id" ] || continue
@@ -93,9 +85,25 @@ jobs:
             messages=$(jq -n --argjson a "$messages" --argjson b "$found" '$a + $b')
           done <<<"$failed"
 
-          if [ "$CONCLUSION" = "startup_failure" ]; then
-            text+=$'\n'"• The workflow file is invalid or a required setting is missing, so no job started."
+          case "$CONCLUSION" in
+            timed_out) verb="timed out" ;;
+            startup_failure) verb="couldn't start"
+              text+=$'\n'"• The workflow file is invalid or a required setting is missing, so no job started." ;;
+            cancelled)
+              if jq -e 'any(.[]; test("exceeded the maximum execution time"))' <<<"$messages" >/dev/null; then
+                verb="timed out"
+              else
+                echo "Cancelled by hand, so no alert."
+                exit 0
+              fi ;;
+            *) verb="failed" ;;
+          esac
+          header=":rotating_light: *<$RUN_URL|$(printf '%s' "$WORKFLOW" | esc)>* $verb in \`$REPO\`"
+          if [ "$TRIGGER" != "schedule" ] || [ "$BRANCH" != "$DEFAULT_BRANCH" ]; then
+            [ "$TRIGGER" = "workflow_dispatch" ] && how="manual" || how="$TRIGGER"
+            header+=" _(${how} run on ${BRANCH})_"
           fi
+          text="$header$text"
 
           # Up to 6 distinct messages, one line each.
           bullets=$(jq -r '
@@ -113,6 +121,7 @@ jobs:
           fi
 
           # Failures in a row on this branch, and the last success before them.
+          # Cancelled runs are skipped, so a timed-out run doesn't count in the streak.
           runs=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
                    -f branch="$BRANCH" -f status=completed -F per_page=50 2>/dev/null) \
             || runs='{"workflow_runs":[]}'
