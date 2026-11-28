@@ -53,6 +53,20 @@ History before 10 Nov 2026 was copied from JPD's Appcast table, once:
 venv/bin/python -m feed_health.backfill_listings --admin-key ../005_job-performance-dashboard/service_account.json
 ```
 
+## API usage
+
+The API usage tab shows what Google charges for the APIs JGP uses, in GBP, by API, SKU, project,
+API key or caller. It reads one view, `site-monitoring-421401.billing_data.v_api_usage`, which
+combines the Cloud Billing exports of both billing accounts and converts euros at Google's own daily
+rates. The view's SQL isn't in this repo (it names the billing accounts). The dashboard's service
+account needs read access to the `billing_data` dataset. Optional friendly names for API keys go in
+the app's Secrets, keyed by the key's last 4 characters:
+
+```toml
+[api_usage_names]
+AbC1 = "Website location search"
+```
+
 ## Deploy on Streamlit Community Cloud
 
 1. Give the app its own read-only service account: BigQuery Job User on the project, then
@@ -94,6 +108,6 @@ Staleness thresholds (orange / red hours) are set in `defaults` and can be overr
 | `feed_health/collect.py` | The collector run (`python -m feed_health.collect`) |
 | `feed_health/setup.py` | Creates the datasets, grants access, creates tables and views |
 | `feed_health/backfill_listings.py` | One-off copy of Jobiqo listing history from JPD into `export_listings` |
-| `dashboard/` | Streamlit app (`app.py`) and its tested display logic (`helpers.py`) |
+| `dashboard/` | Streamlit app (`app.py`) and its tested display logic (`helpers.py`, `api_usage.py`) |
 | `config/feeds.yml` | Feed membership and staleness thresholds |
 | `.github/workflows/collect.yml` | The collector Action |

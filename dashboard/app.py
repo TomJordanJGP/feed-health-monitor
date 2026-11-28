@@ -22,7 +22,7 @@ from google.oauth2.service_account import Credentials
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # project root, for feed_health/dashboard
 
-from dashboard import access, helpers  # noqa: E402
+from dashboard import access, api_usage, helpers  # noqa: E402
 from feed_health.config import load_settings  # noqa: E402
 
 LOGO = "https://media.jobsgopublic.com/wp-content/uploads/2025/10/JGP-Logo_RGB.png"
@@ -41,6 +41,8 @@ access.require_staff()
 
 settings = load_settings(require_urls=False)
 DATASET = os.environ.get("FEED_HEALTH_DASHBOARD_DATASET", "feed_health")
+# Both Cloud Billing exports in one shape, in GBP (the view's SQL is kept out of this public repo)
+BILLING_VIEW = f"{settings.bq_project}.billing_data.v_api_usage"
 
 
 @st.cache_resource
@@ -62,6 +64,23 @@ def show_table(table: pd.DataFrame, **kwargs) -> None:
 def view(name: str) -> pd.DataFrame:
     sql = f"SELECT * FROM `{settings.bq_project}.{DATASET}.{name}`"
     return client().query_and_wait(sql).to_dataframe(create_bqstorage_client=False)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def api_usage_rows() -> pd.DataFrame:
+    """Every day of billing data (a few thousand rows); the tab filters in memory. Billing data
+    only moves every few hours, so an hour's cache is plenty."""
+    sql = f"SELECT * FROM `{BILLING_VIEW}`"
+    return client().query_and_wait(sql).to_dataframe(create_bqstorage_client=False)
+
+
+def api_key_names() -> dict:
+    """Optional friendly names for API keys, by their last 4 characters: the app's secrets
+    [api_usage_names], e.g. Ab12 = "Website location search". Never in this public repo."""
+    try:
+        return {str(k): str(v) for k, v in st.secrets.get("api_usage_names", {}).items()}
+    except (FileNotFoundError, st.errors.StreamlitSecretNotFoundError):
+        return {}
 
 
 # --------------------------------------------------------------------------- header
@@ -94,8 +113,8 @@ if monitor != "green":
         f"The monitor hasn't recorded a check for {helpers.age_label(minutes / 60)}. The figures below may be "
         "out of date: check the collector's GitHub Action (TomJordanJGP/feed-health-monitor).")
 
-tab_status, tab_summary, tab_new, tab_employers, tab_dups, tab_companies = st.tabs(
-    ["Feed status", "Summary", "New vacancies", "Employers", "Duplicates", "Companies"])
+tab_status, tab_summary, tab_new, tab_employers, tab_dups, tab_companies, tab_api = st.tabs(
+    ["Feed status", "Summary", "New vacancies", "Employers", "Duplicates", "Companies", "API usage"])
 
 
 def number(value) -> str:
@@ -265,5 +284,99 @@ with tab_companies:
             show_table(missing, height=min(38 * (len(missing) + 1), 500))
         st.caption("Employers with jobs in a feed now that no HubSpot company matches by Jobiqo ID, ATS ID or name. "
                    "Civil Service departments are among them: HubSpot holds no Jobiqo IDs for them.")
+
+# --------------------------------------------------------------------------- API usage
+
+FRESHNESS_HINTS = {
+    "Jobiqo account": "It reaches us through the BigQuery scheduled query \"Copy jobsgopublic billing export\" "
+                      "(every 6 h): check its run history in BigQuery → Scheduled queries.",
+    "JGP account": "Google writes it directly. If the export was switched on recently, Google is still filling "
+                   "in its history; otherwise check Billing → Billing export.",
+}
+
+
+def pounds(value: float) -> str:
+    return f"£{value:,.2f}"
+
+
+with tab_api:
+    try:
+        billing_rows = api_usage_rows()
+    except Exception as exc:  # anything from BigQuery: keep the other tabs working
+        billing_rows = None
+        st.error(f"Couldn't load the Google billing data (`{BILLING_VIEW}`): {exc}")
+
+    if billing_rows is not None and billing_rows.empty:
+        st.info("No Google billing data yet.")
+    elif billing_rows is not None:
+        usage = api_usage.usage_frame(billing_rows, api_key_names())
+        gbp_history_start = usage.loc[usage["currency"] == "GBP", "day"].min()
+        now_utc = datetime.now(timezone.utc)
+        for fresh in api_usage.freshness(usage, now_utc):
+            symbol = "€" if fresh["currency"] == "EUR" else "£" if fresh["currency"] == "GBP" else fresh["currency"]
+            st.markdown(f"**{fresh['account']} ({symbol}):** data up to {helpers.uk_time(fresh['last_export'])} "
+                        f"({helpers.age_label(fresh['hours'])} ago) {helpers.STATUS_LABELS[fresh['state']].split()[0]}")
+            if fresh["state"] != "green":
+                (st.error if fresh["state"] == "red" else st.warning)(
+                    f"No new billing data for the {fresh['account']} for {helpers.age_label(fresh['hours'])}. "
+                    + FRESHNESS_HINTS.get(fresh["account"], ""))
+
+        a1, a2, a3 = st.columns([2, 3, 2])
+        period = a1.selectbox("Period", list(api_usage.PERIODS), index=1)
+        projects = a2.multiselect("Project", sorted(usage["Project"].unique()), placeholder="All projects")
+        split = a3.selectbox("Split by", list(api_usage.SPLITS))
+        if projects:
+            usage = usage[usage["Project"].isin(projects)]
+
+        today = now_utc.date()
+        tile = api_usage.tiles(usage, today)
+        t1, t2, t3 = st.columns(3)
+        t1.metric("This month so far", pounds(tile["month_to_date"]),
+                  f"{tile['last_month_name']} to the same day: {pounds(tile['last_month_to_date'])}",
+                  delta_color="off", delta_arrow="off")
+        t2.metric(tile["last_month_name"], pounds(tile["last_month"]))
+        t3.metric("Biggest cost this month", tile["top_api"] or helpers.DASH,
+                  f"{tile['top_share']:.0%} of this month" if tile["top_api"] else None,
+                  delta_color="off", delta_arrow="off")
+
+        window, monthly = api_usage.window_for(period, today)
+        chart_rows, groups = api_usage.chart_data(usage, split, window, monthly)
+        if chart_rows.empty:
+            st.info("No usage in this period.")
+        else:
+            x = (alt.X("yearmonth(period):T", title=None, axis=alt.Axis(format="%b %Y", labelAngle=0)) if monthly
+                 else alt.X("yearmonthdate(period):T", title=None, axis=alt.Axis(format="%d %b", labelAngle=0)))
+            chart = alt.Chart(chart_rows).mark_bar().encode(
+                x=x,
+                y=alt.Y("sum(cost):Q", title="Cost (£)"),
+                color=alt.Color("group:N", sort=groups, scale=alt.Scale(domain=groups),
+                                legend=alt.Legend(title=None, orient="bottom", columns=2, labelLimit=420)),
+                order=alt.Order("stack:Q"),
+                tooltip=[alt.Tooltip("yearmonth(period):T" if monthly else "yearmonthdate(period):T",
+                                     title="Month" if monthly else "Day", format="%b %Y" if monthly else "%a %d %b"),
+                         alt.Tooltip("group:N", title=split),
+                         alt.Tooltip("sum(cost):Q", title="Cost (£)", format=",.2f")],
+            ).properties(height=360)
+            st.altair_chart(chart, width="stretch")
+            notes = ["The last day or two can still change: Google adds late usage after the fact."]
+            if api_usage.has_estimated_rates(usage, window):
+                start = "" if pd.isna(gbp_history_start) else f" from {gbp_history_start:%-d %b %Y}"
+                notes.append("Some euro costs in this period use Google's GBP rate from the nearest day that has one "
+                             f"(the JGP account's billing history runs{start}), so they're approximate.")
+            st.caption(" ".join(notes))
+
+            table = api_usage.usage_table(usage, split, window)
+            st.dataframe(table, hide_index=True, width="stretch", height=min(35 * (len(table) + 1) + 3, 600),
+                         column_config={"Cost (£)": st.column_config.NumberColumn(format="accounting"),
+                                        "Share": st.column_config.NumberColumn(format="%.1f%%")})
+        st.caption(
+            "What Google charges for the APIs JGP uses, from the Cloud Billing exports of both billing accounts, in GBP. "
+            "The Jobiqo account (project jobsgopublic) is billed in euros and converted at Google's own daily "
+            "exchange rates. Costs are net of any credits. **Usage, Price, Free usage:** shown where a row has one "
+            "unit (calls and TiB don't add up). **Price** is the effective rate on paid usage. **Free usage:** "
+            "usage Google charged nothing for, such as a monthly free allowance. **vs previous period:** against "
+            "the same number of days just before. **Caller:** the API key and whether it's called from a browser "
+            "or a server; for BigQuery, scheduled queries and Looker Studio reports. Google doesn't say which "
+            "account ran other queries, so they're grouped as Other BigQuery use.")
 
 st.caption(f"Dataset `{settings.bq_project}.{DATASET}` · statuses as of {helpers.uk_time(last_run)} UK time")
