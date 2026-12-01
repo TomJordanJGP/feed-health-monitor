@@ -43,6 +43,7 @@ settings = load_settings(require_urls=False)
 DATASET = os.environ.get("FEED_HEALTH_DASHBOARD_DATASET", "feed_health")
 # Both Cloud Billing exports in one shape, in GBP (the view's SQL is kept out of this public repo)
 BILLING_VIEW = f"{settings.bq_project}.billing_data.v_api_usage"
+PRICES_VIEW = f"{settings.bq_project}.billing_data.v_sku_prices"  # Google's latest price list
 
 
 @st.cache_resource
@@ -71,6 +72,14 @@ def api_usage_rows() -> pd.DataFrame:
     """Every day of billing data (a few thousand rows); the tab filters in memory. Billing data
     only moves every few hours, so an hour's cache is plenty."""
     sql = f"SELECT * FROM `{BILLING_VIEW}`"
+    return client().query_and_wait(sql).to_dataframe(create_bqstorage_client=False)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def sku_price_rows() -> pd.DataFrame:
+    """Price tiers for the SKUs we've used (the full list holds ~100k SKUs)."""
+    sql = (f"SELECT * FROM `{PRICES_VIEW}` "
+           f"WHERE sku_id IN (SELECT DISTINCT sku_id FROM `{BILLING_VIEW}`)")
     return client().query_and_wait(sql).to_dataframe(create_bqstorage_client=False)
 
 
@@ -310,6 +319,12 @@ with tab_api:
         st.info("No Google billing data yet.")
     elif billing_rows is not None:
         usage = api_usage.usage_frame(billing_rows, api_key_names())
+        try:
+            prices = api_usage.price_lists(sku_price_rows())
+        except Exception as exc:  # the tab still works without list prices
+            prices = None
+            st.warning(f"Couldn't load Google's price list (`{PRICES_VIEW}`), so list prices and free "
+                       f"allowances aren't shown: {exc}")
         gbp_history_start = usage.loc[usage["currency"] == "GBP", "day"].min()
         now_utc = datetime.now(timezone.utc)
         for fresh in api_usage.freshness(usage, now_utc):
@@ -325,10 +340,13 @@ with tab_api:
         period = a1.selectbox("Period", list(api_usage.PERIODS), index=1)
         projects = a2.multiselect("Project", sorted(usage["Project"].unique()), placeholder="All projects")
         split = a3.selectbox("Split by", list(api_usage.SPLITS))
+        today = now_utc.date()
+        # Allowances and price tiers count per billing account, so they use every project's usage
+        month_used = api_usage.month_usage(usage, prices, today) if prices else None
+        allowances = api_usage.allowance_table(usage, prices, today) if prices else None
         if projects:
             usage = usage[usage["Project"].isin(projects)]
 
-        today = now_utc.date()
         tile = api_usage.tiles(usage, today)
         t1, t2, t3 = st.columns(3)
         t1.metric("This month so far", pounds(tile["month_to_date"]),
@@ -365,7 +383,22 @@ with tab_api:
                              f"(the JGP account's billing history runs{start}), so they're approximate.")
             st.caption(" ".join(notes))
 
-            table = api_usage.usage_table(usage, split, window)
+        if allowances is not None:
+            st.subheader("Free allowances this month")
+            if allowances.empty:
+                st.info("No free allowance has been used yet this month.")
+            else:
+                st.dataframe(allowances, hide_index=True, width="stretch",
+                             height=min(35 * (len(allowances) + 1) + 3, 420),
+                             column_config={"Used %": st.column_config.ProgressColumn(
+                                 "Used %", min_value=0, max_value=100, format="%.0f%%")})
+            st.caption("Google's free usage each month, per billing account (Cloud Logging: per project), for every "
+                       "project whatever the filter above. 🟠 at 80%; 🔴 once used up, with the day it ran out: "
+                       "from then on that SKU is paid. Google resets allowances at midnight US Pacific time, so "
+                       "around the 1st the days here (UTC) can be a few hours out.")
+
+        if not chart_rows.empty:
+            table = api_usage.usage_table(usage, split, window, prices, month_used)
             st.dataframe(table, hide_index=True, width="stretch", height=min(35 * (len(table) + 1) + 3, 600),
                          column_config={"Cost (£)": st.column_config.NumberColumn(format="accounting"),
                                         "Share": st.column_config.NumberColumn(format="%.1f%%")})
@@ -377,6 +410,8 @@ with tab_api:
             "usage Google charged nothing for, such as a monthly free allowance. **vs previous period:** against "
             "the same number of days just before. **Caller:** the API key and whether it's called from a browser "
             "or a server; for BigQuery, scheduled queries and Looker Studio reports. Google doesn't say which "
-            "account ran other queries, so they're grouped as Other BigQuery use.")
+            "account ran other queries, so they're grouped as Other BigQuery use. **List price** (split by SKU): "
+            "Google's current tiers from the JGP account's price list, with this month's usage when it's near a "
+            "cheaper tier. Jobiqo's account paid exactly these list prices in November 2026.")
 
 st.caption(f"Dataset `{settings.bq_project}.{DATASET}` · statuses as of {helpers.uk_time(last_run)} UK time")

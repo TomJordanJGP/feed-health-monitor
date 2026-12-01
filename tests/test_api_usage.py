@@ -234,7 +234,8 @@ def prices():
         + tier_rows("Vertex AI|Gemini Flash Lite Output", "count", [(0, 1e6, 1.87925)])
         + tier_rows("Cloud Logging|Log Storage cost", "gibibyte", [(0, 1, 0), (50, 1, 0.37585)], level="PROJECT")
         + tier_rows("Places API|Basic Data", "count", [(0, 1, 0)])
-        + tier_rows("BigQuery|Streaming Insert", "mebibyte", [(0, 200, 0.007517)])))
+        + tier_rows("BigQuery|Streaming Insert", "mebibyte", [(0, 200, 0.007517)])
+        + tier_rows("BigQuery|Active Logical Storage", "gibibyte month", [(0, 1, 0), (10, 1, 0.015034)])))
 
 
 @pytest.mark.parametrize("sku_id, used, text", [
@@ -248,6 +249,7 @@ def prices():
     ("Cloud Logging|Log Storage cost", None, "50 GiB free a month per project, then £0.376 per GiB"),
     ("Places API|Basic Data", None, "Free"),
     ("BigQuery|Streaming Insert", None, "£0.0075 per 200 MiB"),
+    ("BigQuery|Active Logical Storage", None, "10 GiB free a month, then £0.015 per GiB-month"),
 ])
 def test_list_price_text(prices, sku_id, used, text):
     assert api_usage.list_price_text(prices[sku_id], used) == text
@@ -292,11 +294,17 @@ def test_allowance_table_empty_month(prices):
 
 def test_sku_table_gets_a_list_price_only_when_split_by_sku(frame, prices):
     window = api_usage.period_window(TODAY, 30)
-    table = api_usage.usage_table(frame, "SKU", window, prices, TODAY)
+    table = api_usage.usage_table(frame, "SKU", window, prices, {"Places API|Place Details": 60000})
     by_sku = dict(zip(table["SKU"], table["List price"]))
-    assert by_sku["Place Details"].startswith("5,000 free a month")
-    assert by_sku["Active Logical Storage"] == DASH                  # not in the price list
-    assert "List price" not in api_usage.usage_table(frame, "API", window, prices, TODAY).columns
+    assert by_sku["Place Details"].endswith("(this month 60,000 of 100,000)")
+    assert by_sku["Geocoding"] == "10,000 free a month, then £3.76 per 1,000"
+    assert by_sku["Active Logical Storage"] == "10 GiB free a month, then £0.015 per GiB-month"
+    assert by_sku["Analysis"] == "1 TiB free a month, then £4.70 per TiB"
+    gemini = table[table["SKU"] == "Gemini Flash Lite Output"].iloc[0]
+    assert gemini["Price"] == "£2.22 per 1M" and gemini["List price"] == "£1.88 per 1M"   # same terms
+    assert list(table.columns) == ["API", "SKU", "Usage", "Cost (£)", "Price", "List price", "Free usage", "Share",
+                                   "vs previous period"]
+    assert "List price" not in api_usage.usage_table(frame, "API", window, prices).columns
     pa.Table.from_pandas(table)
 
 
@@ -306,3 +314,9 @@ def test_month_usage_takes_the_busiest_account(prices):
         row(date(2026, 11, 4), "Geocoding API", "Geocoding", "count", 100, 0.0, account="JGP account", currency="GBP"),
     ]))
     assert api_usage.month_usage(frame, prices, TODAY) == {"Geocoding API|Geocoding": 8500.0}
+
+
+def test_sku_missing_from_the_price_list_shows_a_dash(frame, prices):
+    del prices["Geocoding API|Geocoding"]
+    table = api_usage.usage_table(frame, "SKU", api_usage.period_window(TODAY, 30), prices)
+    assert table.loc[table["SKU"] == "Geocoding", "List price"].iloc[0] == DASH

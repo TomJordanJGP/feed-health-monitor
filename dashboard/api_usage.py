@@ -132,12 +132,15 @@ def _usage_text(units: float, unit) -> str:
     return f"{_amount(units)}{suffix}"
 
 
-def _price_text(cost: float, units: float, free: float, unit) -> str:
+def _price_text(cost: float, units: float, free: float, unit, quantity: float | None = None) -> str:
+    """Cost per paid unit. `quantity` (the list price's, e.g. 1M) puts it in the list price's terms."""
     if cost == 0 and units > 0:
         return "Free"
     paid = units - free
     if not isinstance(unit, str) or paid <= 0:
         return DASH
+    if quantity:
+        return f"{money(cost / paid * quantity)} {_per(quantity, unit)}"
     _, scale, per = UNITS.get(unit, ("", 1, f"per {unit}"))
     return f"{money(cost / paid * scale)} {per}"
 
@@ -152,13 +155,15 @@ def _change_text(current: float, previous) -> str:
 
 
 def usage_table(f: pd.DataFrame, split: str, window: Window, prices: dict | None = None,
-                today: date | None = None) -> pd.DataFrame:
+                month_used: dict | None = None) -> pd.DataFrame:
     """One row per value of the split in the window, biggest cost first. Usage, price and free
     usage only where the row has a single pricing unit (calls and TiB don't add up). Split by SKU
-    with `prices` (from price_lists) and `today`, it adds Google's list price for each SKU."""
+    with `prices` (from price_lists), it adds Google's list price for each SKU; `month_used`
+    (from month_usage) adds how close this month is to a cheaper tier."""
     cols = SPLITS[split]
-    with_list = split == "SKU" and prices is not None and today is not None
-    columns = TABLE_COLUMNS + (["List price"] if with_list else [])
+    with_list = split == "SKU" and prices is not None
+    # List price sits next to Price, so what was paid and Google's list compare side by side
+    columns = TABLE_COLUMNS[:3] + ["List price"] + TABLE_COLUMNS[3:] if with_list else TABLE_COLUMNS
     current = _between(f, window.start, window.end)
     if current.empty:
         return pd.DataFrame(columns=cols + columns)
@@ -171,11 +176,13 @@ def usage_table(f: pd.DataFrame, split: str, window: Window, prices: dict | None
 
     def per_row(r) -> dict:
         one_unit = r["n_units"] == 1
+        tiers = prices.get(r["sku_id"]) if with_list else None
+        quantity = float(tiers["per_quantity"].iloc[-1]) if tiers is not None else None
         key = tuple(r[c] for c in cols) if len(cols) > 1 else r[cols[0]]
         return {
             "Usage": _usage_text(r["units"], r["unit"]) if one_unit else DASH,
             "Cost (£)": round(float(r["cost"]), 2),
-            "Price": _price_text(r["cost"], r["units"], r["free"], r["unit"]) if one_unit else DASH,
+            "Price": _price_text(r["cost"], r["units"], r["free"], r["unit"], quantity) if one_unit else DASH,
             "Free usage": _usage_text(r["free"], r["unit"]) if one_unit and r["free"] > 0 else DASH,
             "Share": round(float(r["cost"]) / total * 100, 1) if total > 0 else 0.0,
             "vs previous period": _change_text(r["cost"], previous.get(key)),
@@ -183,10 +190,10 @@ def usage_table(f: pd.DataFrame, split: str, window: Window, prices: dict | None
 
     details = pd.DataFrame([per_row(r) for _, r in grouped.iterrows()], columns=TABLE_COLUMNS)
     if with_list:
-        used = month_usage(f, prices, today)
+        used = month_used or {}
         details["List price"] = [
             list_price_text(prices[sku], used.get(sku)) if sku in prices else DASH for sku in grouped["sku_id"]]
-    table = pd.concat([grouped[cols].reset_index(drop=True), details], axis=1)
+    table = pd.concat([grouped[cols].reset_index(drop=True), details[columns]], axis=1)
     table["Share"] = table["Share"].astype(float)
     return table
 
@@ -201,7 +208,7 @@ UNIT_NAMES = {  # Google's pricing unit -> (plural suffix after an amount, singu
     "second": (" seconds", "second"), "month": (" months", "month"),
 }
 ALLOWANCE_ORANGE = 0.8
-ALLOWANCE_COLUMNS = ["Account", "API", "SKU", "Free allowance", "Used this month", "Used %", "Status"]
+ALLOWANCE_COLUMNS = ["Status", "Account", "API", "SKU", "Used this month", "Free allowance", "Used %"]
 
 
 def price_lists(rows: pd.DataFrame) -> dict[str, pd.DataFrame]:
@@ -225,6 +232,11 @@ def _quantity(amount: float, unit) -> str:
     """An amount in words: whole numbers without decimals (1 TiB, 5,000), others as _amount."""
     text = f"{int(amount):,}" if float(amount).is_integer() else _amount(amount)
     return f"{text}{UNIT_NAMES.get(unit, (f' {unit}', unit))[0]}"
+
+
+def _free_quantity(amount: float, unit) -> str:
+    """A free allowance: storage reads '10 GiB free a month', not '10 GiB-months a month'."""
+    return _quantity(amount, "gibibyte" if unit == "gibibyte month" else unit)
 
 
 def _per(quantity: float, unit) -> str:
@@ -251,7 +263,7 @@ def list_price_text(tiers: pd.DataFrame, used: float | None = None) -> str:
     if free is not None:
         scope = " per project" if tiers["aggregation_level"].iloc[0] == "PROJECT" else ""
         interval = INTERVAL_WORDS.get(tiers["aggregation_interval"].iloc[0], "")
-        rates[0] = f"{_quantity(free, unit)} free {interval}{scope}, then {rates[0]}"
+        rates[0] = f"{_free_quantity(free, unit)} free {interval}{scope}, then {rates[0]}"
     text = "; ".join(rates)
     if used:
         current = tiers[tiers["tier_start"] <= used].iloc[-1]
@@ -303,7 +315,7 @@ def allowance_table(f: pd.DataFrame, prices: dict, today: date) -> pd.DataFrame:
             rows_out.append({
                 "Account": " · ".join(key),
                 "API": group["API"].iloc[0], "SKU": group["SKU"].iloc[0],
-                "Free allowance": f"{_quantity(free, tiers['unit'].iloc[0])} {interval}".strip(),
+                "Free allowance": f"{_free_quantity(free, tiers['unit'].iloc[0])} {interval}".strip(),
                 "Used this month": _quantity(used, tiers["unit"].iloc[0]),
                 "Used %": round(share * 100, 1),
                 "Status": status,
