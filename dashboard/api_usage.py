@@ -122,6 +122,8 @@ def _amount(value: float) -> str:
         return f"{value:,.0f}"
     if abs(value) >= 1:
         return f"{value:,.2f}"
+    if value != 0 and abs(value) < 0.001:
+        return "<0.001"  # e.g. a few bytes of storage; .3g would print 3.29e-06
     return f"{value:.3g}"
 
 

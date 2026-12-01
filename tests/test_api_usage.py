@@ -208,3 +208,9 @@ def test_view_dtypes_from_bigquery_are_handled():
     assert frame["day"].dtype == "datetime64[ns]"
     assert not api_usage.has_estimated_rates(frame, api_usage.period_window(TODAY, 30))
     assert timedelta(days=1) == api_usage.period_window(TODAY, 1).end - api_usage.period_window(TODAY, 1).prev_end
+
+
+@pytest.mark.parametrize("units, unit, text", [(3.29e-06, "gibibyte", "<0.001 GiB"), (0.5, "tebibyte", "0.5 TiB"),
+                                               (0, "count", "0"), (56431, "count", "56,431")])
+def test_usage_text_never_uses_scientific_notation(units, unit, text):
+    assert api_usage._usage_text(units, unit) == text
