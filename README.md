@@ -67,6 +67,16 @@ the app's Secrets, keyed by the key's last 4 characters:
 AbC1 = "Website location search"
 ```
 
+## Vertex AI
+
+The Vertex AI tab shows every Gemini call from the Vertex projects (CV parsing in
+`site-monitoring-421401`, Profile Matching in `jgp-profile-matching`): calls, failures, tokens and
+estimated cost, per minute, hour or day. Billing only goes down to the hour, so the calls come from
+Cloud Monitoring (`aiplatform.googleapis.com/publisher/online_serving/model_invocation_count` and
+`token_count`), read live. Costs are tokens × the average price Google has billed for that model, and
+the tab checks the total against the bill for the days the billing export has finished. The
+dashboard's service account needs the **Monitoring Viewer** role on both projects.
+
 ## Deploy on Streamlit Community Cloud
 
 1. Give the app its own read-only service account: BigQuery Job User on the project, then
@@ -108,6 +118,6 @@ Staleness thresholds (orange / red hours) are set in `defaults` and can be overr
 | `feed_health/collect.py` | The collector run (`python -m feed_health.collect`) |
 | `feed_health/setup.py` | Creates the datasets, grants access, creates tables and views |
 | `feed_health/backfill_listings.py` | One-off copy of Jobiqo listing history from JPD into `export_listings` |
-| `dashboard/` | Streamlit app (`app.py`) and its tested display logic (`helpers.py`, `api_usage.py`) |
+| `dashboard/` | Streamlit app (`app.py`) and its tested display logic (`helpers.py`, `api_usage.py`, `vertex.py`) |
 | `config/feeds.yml` | Feed membership and staleness thresholds |
 | `.github/workflows/collect.yml` | The collector Action |

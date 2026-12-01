@@ -18,12 +18,13 @@ from pathlib import Path
 import altair as alt
 import pandas as pd
 import streamlit as st
+from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery
 from google.oauth2.service_account import Credentials
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # project root, for feed_health/dashboard
 
-from dashboard import access, api_usage, helpers  # noqa: E402
+from dashboard import access, api_usage, helpers, vertex  # noqa: E402
 from feed_health.config import load_settings  # noqa: E402
 
 # Streamlit re-runs this file on every interaction but keeps imported modules in memory. After a
@@ -32,9 +33,11 @@ from feed_health.config import load_settings  # noqa: E402
 # imports from it) keeps them in step with this file; they're small, so it costs milliseconds.
 helpers = importlib.reload(helpers)
 api_usage = importlib.reload(api_usage)
+vertex = importlib.reload(vertex)
 
 LOGO = "https://media.jobsgopublic.com/wp-content/uploads/2025/10/JGP-Logo_RGB.png"
 SCOPES = ["https://www.googleapis.com/auth/bigquery"]
+MONITORING_SCOPES = ["https://www.googleapis.com/auth/monitoring.read"]  # Vertex AI tab
 
 st.set_page_config(page_title="Feed health · Jobs Go Public", page_icon="🩺", layout="wide")
 st.markdown("""
@@ -54,14 +57,23 @@ BILLING_VIEW = f"{settings.bq_project}.billing_data.v_api_usage"
 PRICES_VIEW = f"{settings.bq_project}.billing_data.v_sku_prices"  # Google's latest price list
 
 
-@st.cache_resource
-def client() -> bigquery.Client:
+def credentials(scopes: list[str]) -> Credentials:
     try:
         info = st.secrets["gcp_service_account"]
-        creds = Credentials.from_service_account_info(dict(info), scopes=SCOPES)
+        return Credentials.from_service_account_info(dict(info), scopes=scopes)
     except (KeyError, FileNotFoundError, st.errors.StreamlitSecretNotFoundError):
-        creds = Credentials.from_service_account_file(str(settings.credentials_path), scopes=SCOPES)
-    return bigquery.Client(project=settings.bq_project, credentials=creds, location=settings.bq_location)
+        return Credentials.from_service_account_file(str(settings.credentials_path), scopes=scopes)
+
+
+@st.cache_resource
+def client() -> bigquery.Client:
+    return bigquery.Client(project=settings.bq_project, credentials=credentials(SCOPES), location=settings.bq_location)
+
+
+@st.cache_resource
+def monitoring() -> AuthorizedSession:
+    """Cloud Monitoring, read-only: the service account has Monitoring Viewer on the Vertex projects."""
+    return AuthorizedSession(credentials(MONITORING_SCOPES))
 
 
 def show_table(table: pd.DataFrame, **kwargs) -> None:
@@ -89,6 +101,15 @@ def sku_price_rows() -> pd.DataFrame:
     sql = (f"SELECT * FROM `{PRICES_VIEW}` "
            f"WHERE sku_id IN (SELECT DISTINCT sku_id FROM `{BILLING_VIEW}`)")
     return client().query_and_wait(sql).to_dataframe(create_bqstorage_client=False)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def vertex_series(metric: str) -> dict[str, list[dict]]:
+    """One Cloud Monitoring metric for every Vertex project: each minute with calls, all history
+    (a few hundred points), filtered in memory. 15 minutes' cache, so today's calls show up well
+    before the billing export has them."""
+    now = datetime.now(timezone.utc)
+    return {project: vertex.fetch_series(monitoring(), project, metric, now) for project in vertex.PROJECTS}
 
 
 def api_key_names() -> dict:
@@ -130,8 +151,8 @@ if monitor != "green":
         f"The monitor hasn't recorded a check for {helpers.age_label(minutes / 60)}. The figures below may be "
         "out of date: check the collector's GitHub Action (TomJordanJGP/feed-health-monitor).")
 
-tab_status, tab_summary, tab_new, tab_employers, tab_dups, tab_companies, tab_api = st.tabs(
-    ["Feed status", "Summary", "New vacancies", "Employers", "Duplicates", "Companies", "API usage"])
+tab_status, tab_summary, tab_new, tab_employers, tab_dups, tab_companies, tab_api, tab_vertex = st.tabs(
+    ["Feed status", "Summary", "New vacancies", "Employers", "Duplicates", "Companies", "API usage", "Vertex AI"])
 
 
 def number(value) -> str:
@@ -438,5 +459,152 @@ with tab_api:
             "account ran other queries, so they're grouped as Other BigQuery use. **List price** (split by SKU): "
             "Google's current tiers from the JGP account's price list, with the month's usage when it's near a "
             "cheaper tier. Jobiqo's account paid exactly these list prices in November 2026.")
+
+# --------------------------------------------------------------------------- Vertex AI
+
+RESULT_COLOURS = {vertex.OK: "#643791", "Rate-limited (429)": "#f28c28", "Cancelled (499)": "#9e9e9e"}
+COUNT, POUNDS_4 = "{:,.0f}", "{:,.4f}"
+VERTEX_FORMATS = {"Time (UK)": "{:%a %d %b, %H:%M}", "Calls": COUNT, "Failed": COUNT, "Input tokens": COUNT,
+                  "Output tokens": COUNT, "Est. cost (£)": POUNDS_4, "Cost per call (£)": "{:,.5f}"}
+TIME_UNITS = {"min": ("yearmonthdatehoursminutes", "%d %b %H:%M", "%a %d %b, %H:%M"),
+              "h": ("yearmonthdatehours", "%d %b %H:00", "%a %d %b, %H:00"),
+              "D": ("yearmonthdate", "%d %b", "%a %d %b")}
+
+
+def vertex_table(table: pd.DataFrame, max_height: int) -> None:
+    """Counts with thousands separators, £ to 4 places (calls cost fractions of a penny), dashes for
+    missing values; the numbers underneath stay numeric, so columns still sort."""
+    formats = {column: fmt for column, fmt in VERTEX_FORMATS.items() if column in table.columns}
+    st.dataframe(table.style.format(na_rep=helpers.DASH).format(formats, na_rep=helpers.DASH), hide_index=True, width="stretch",
+                 height=min(35 * (len(table) + 1) + 3, max_height))
+
+
+def pence(value) -> str:
+    """Cost per call: pence under £1, with enough places that a fraction of a penny still shows."""
+    if value is None or pd.isna(value):
+        return helpers.DASH
+    return pounds(value) if value >= 1 else f"{value * 100:,.2f}p" if value >= 0.0001 else "<0.01p"
+
+
+with tab_vertex:
+    try:
+        vertex_calls = vertex.calls_frame(vertex_series(vertex.CALLS_METRIC))
+        vertex_tokens = vertex.tokens_frame(vertex_series(vertex.TOKENS_METRIC))
+    except Exception as exc:  # anything from Cloud Monitoring: keep the other tabs working
+        vertex_calls = None
+        st.error(f"Couldn't read the Vertex AI calls from Cloud Monitoring: {exc}. The dashboard's service account "
+                 f"needs the Monitoring Viewer role on {', '.join(vertex.PROJECTS)}.")
+
+    if vertex_calls is not None and vertex_calls.empty and vertex_tokens.empty:
+        st.info("Cloud Monitoring has no Vertex AI calls for these projects.")
+    elif vertex_calls is not None:
+        try:
+            vertex_billing = api_usage_rows()
+        except Exception as exc:  # the calls still show; only costs need billing
+            vertex_billing = None
+            st.warning(f"Couldn't load the billing data (`{BILLING_VIEW}`), so costs aren't shown: {exc}")
+        token_prices = vertex.token_prices(vertex_billing) if vertex_billing is not None else {}
+        vertex_tokens = vertex.priced(vertex_tokens, token_prices)
+
+        v1, v2, v3 = st.columns([2, 2.5, 3.5])
+        vertex_period = v1.selectbox("Period", list(vertex.PERIODS), index=1, key="vertex_period")
+        vertex_projects = v2.multiselect("Project", sorted(set(vertex_calls["Project"]) | set(vertex_tokens["Project"])),
+                                         placeholder="All projects", key="vertex_projects")
+        if vertex_projects:
+            vertex_calls = vertex_calls[vertex_calls["Project"].isin(vertex_projects)]
+            vertex_tokens = vertex_tokens[vertex_tokens["Project"].isin(vertex_projects)]
+        vertex_models = v3.multiselect("Model", sorted(set(vertex_calls["Model"]) | set(vertex_tokens["Model"])),
+                                       placeholder="All models", key="vertex_models")
+        if vertex_models:
+            vertex_calls = vertex_calls[vertex_calls["Model"].isin(vertex_models)]
+            vertex_tokens = vertex_tokens[vertex_tokens["Model"].isin(vertex_models)]
+
+        now_utc = datetime.now(timezone.utc)
+        first_seen = pd.concat([vertex_calls["time"], vertex_tokens["time"]]).min()
+        start = vertex.window_start(vertex_period, now_utc, None if pd.isna(first_seen) else first_seen.to_pydatetime())
+        calls, tokens = vertex.within(vertex_calls, start), vertex.within(vertex_tokens, start)
+
+        tile = vertex.tiles(calls, tokens)
+        t1, t2, t3, t4, t5 = st.columns(5)
+        t1.metric("Calls", f"{tile['calls']:,.0f}")
+        t2.metric("Failed calls", f"{tile['failed']:,.0f}",
+                  help="Refused (e.g. rate-limited, 429) or errored. They use no tokens and cost nothing.")
+        t3.metric("Estimated cost", helpers.DASH if pd.isna(tile["cost"]) else pounds(tile["cost"]))
+        t4.metric("Cost per call", pence(tile["cost_per_call"]), help="Estimated cost ÷ successful calls.")
+        t5.metric("Tokens per call", helpers.DASH if tile["input_per_call"] is None else
+                  f"{tile['input_per_call']:,.0f} in · {tile['output_per_call']:,.0f} out")
+
+        bucket = vertex.PERIODS[vertex_period][1]
+        cost_rows, result_rows = vertex.chart_frames(calls, tokens, bucket)
+        if cost_rows.empty:
+            st.info("No Vertex AI calls in this period.")
+        else:
+            unit, axis_format, tip_format = TIME_UNITS[bucket]
+            x = alt.X(f"{unit}(time):T", title=None, axis=alt.Axis(format=axis_format, labelAngle=0))
+            when = alt.Tooltip(f"{unit}(time):T", title=f"{vertex.BUCKET_WORDS[bucket].capitalize()} (UK)",
+                               format=tip_format)
+            tooltip = [when, alt.Tooltip("Project:N"), alt.Tooltip("Model:N"),
+                       alt.Tooltip("calls:Q", title="Calls", format=",.0f"),
+                       alt.Tooltip("input:Q", title="Input tokens", format=",.0f"),
+                       alt.Tooltip("output:Q", title="Output tokens", format=",.0f"),
+                       alt.Tooltip("cost:Q", title="Est. cost (£)", format=",.4f")]
+            if bucket != "min":  # a call's tokens can straddle two minutes, so per call only per hour or day
+                tooltip.append(alt.Tooltip("cost_per_call:Q", title="Cost per call (£)", format=",.4f"))
+            colour = alt.Color("Model:N", legend=alt.Legend(title=None, orient="bottom", columns=3, labelLimit=320))
+            base = alt.Chart(cost_rows).encode(x=x, color=colour, tooltip=tooltip)
+            cost_chart = (base.mark_circle(opacity=0.8).encode(
+                              y=alt.Y("cost:Q", title="Est. cost (£)"),
+                              size=alt.Size("calls:Q", title="Calls", legend=None, scale=alt.Scale(range=[40, 400])))
+                          if bucket == "min" else
+                          base.mark_bar().encode(y=alt.Y("sum(cost):Q", title="Est. cost (£)")))
+            st.markdown(f"**Cost per {vertex.BUCKET_WORDS[bucket]}**")
+            st.altair_chart(cost_chart.properties(height=320), width="stretch")
+
+            results = sorted(result_rows["Result"].unique(), key=lambda r: (r != vertex.OK, r))
+            result_colour = alt.Color("Result:N", sort=results, scale=alt.Scale(
+                domain=results, range=[RESULT_COLOURS.get(r, "#d62728") for r in results]),
+                legend=alt.Legend(title=None, orient="bottom"))
+            calls_chart = alt.Chart(result_rows).mark_bar().encode(
+                x=x, y=alt.Y("sum(calls):Q", title="Calls"), color=result_colour,
+                tooltip=[when, alt.Tooltip("Result:N"), alt.Tooltip("sum(calls):Q", title="Calls", format=",.0f")])
+            st.markdown(f"**Calls per {vertex.BUCKET_WORDS[bucket]}**")
+            st.altair_chart(calls_chart.properties(height=220), width="stretch")
+
+            if vertex_billing is not None:
+                project_ids = sorted(set(calls["project_id"]) | set(tokens["project_id"]))
+                # whole days of tokens: the bill counts whole UTC days, the period starts mid-day
+                check = vertex.reconcile(vertex_tokens, vertex_billing, project_ids, start, vertex_models)
+                if check is None:
+                    st.caption("Google hasn't billed any of this period yet (the billing export runs about a day "
+                               "behind), so the cost is an estimate at the prices it billed before.")
+                else:
+                    days = (f"{check['first_day']:%-d %b}" if check["first_day"] == check["last_day"]
+                            else f"{check['first_day']:%-d %b} to {check['last_day']:%-d %b}")
+                    st.caption(f"**Check against the bill:** for {days} (UTC days the billing export has finished), "
+                               f"Google billed {pounds(check['billed'])} and the estimate here comes to "
+                               f"{pounds(check['estimated'])}. Later calls are estimates until the bill catches up.")
+
+            st.subheader("By model")
+            models = vertex.model_table(calls, tokens, token_prices)
+            vertex_table(models, 420)
+            unpriced = vertex.unpriced_models(tokens)
+            if unpriced:
+                st.caption(f"No cost for {', '.join(unpriced)}: Google has never billed these models on our accounts "
+                           "(usually because the usage was free), so there's no price to apply.")
+
+            st.subheader("Call log (by minute)")
+            log = vertex.call_log(calls, tokens)
+            vertex_table(log, 500)
+
+        st.caption(
+            "Every Vertex AI (Gemini) call made from our Google Cloud projects, from Cloud Monitoring: "
+            f"{', '.join(f'**{name}** = {project}' for project, name in vertex.PROJECTS.items())}. Google records "
+            "calls per minute (it keeps no list of individual requests), so one row in the call log is usually one "
+            "call. A call's input tokens are counted when it arrives and its output when the answer finishes, often "
+            "the next minute: a minute with tokens but no calls is the end of an earlier call. **Estimated cost:** "
+            "tokens × the average price Google has billed us for that model and project (blending any free usage and "
+            "global/regional rates), so it should match the bill to within a penny; tokens Google bills as cached "
+            "are counted at the full input price. Costs are read live (refreshed every 15 minutes); the API usage "
+            "tab shows the billed cost once the billing export has it.")
 
 st.caption(f"Dataset `{settings.bq_project}.{DATASET}` · statuses as of {helpers.uk_time(last_run)} UK time")
