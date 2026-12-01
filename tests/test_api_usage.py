@@ -16,7 +16,7 @@ TODAY = date(2026, 11, 28)
 def row(day, service, sku, unit, units, cost, *, project="jobsgopublic", account="Jobiqo account", currency="EUR",
         key=None, platform=None, caller=None, estimated=False, export=datetime(2026, 11, 28, 3, tzinfo=UTC)):
     return dict(day=day, account=account, currency=currency, project_id=project, project_name=project,
-                service=service, sku=sku, unit=unit, key_suffix=key, platform=platform, caller=caller,
+                service=service, sku_id=f"{service}|{sku}", sku=sku, unit=unit, key_suffix=key, platform=platform, caller=caller,
                 rate_estimated=estimated, units=units, cost_native=cost, cost_gbp=cost, last_export=export)
 
 
@@ -214,3 +214,95 @@ def test_view_dtypes_from_bigquery_are_handled():
                                                (0, "count", "0"), (56431, "count", "56,431")])
 def test_usage_text_never_uses_scientific_notation(units, unit, text):
     assert api_usage._usage_text(units, unit) == text
+
+
+# --------------------------------------------------------------------------- list prices and allowances
+
+def tier_rows(sku_id, unit, tiers, level="ACCOUNT", interval="MONTHLY"):
+    service, sku = sku_id.split("|")
+    return [dict(sku_id=sku_id, service=service, sku=sku, unit=unit, aggregation_level=level,
+                 aggregation_interval=interval, tier_index=i, tier_start=start, per_quantity=qty, price_gbp=price)
+            for i, (start, qty, price) in enumerate(tiers)]
+
+
+@pytest.fixture
+def prices():
+    return api_usage.price_lists(pd.DataFrame(
+        tier_rows("Places API|Place Details", "count", [(0, 1000, 0), (5000, 1000, 12.7789), (100000, 1000, 10.22312)])
+        + tier_rows("Geocoding API|Geocoding", "count", [(0, 1000, 0), (10000, 1000, 3.7585)])
+        + tier_rows("BigQuery|Analysis", "tebibyte", [(0, 1, 0), (1, 1, 4.698125)])
+        + tier_rows("Vertex AI|Gemini Flash Lite Output", "count", [(0, 1e6, 1.87925)])
+        + tier_rows("Cloud Logging|Log Storage cost", "gibibyte", [(0, 1, 0), (50, 1, 0.37585)], level="PROJECT")
+        + tier_rows("Places API|Basic Data", "count", [(0, 1, 0)])
+        + tier_rows("BigQuery|Streaming Insert", "mebibyte", [(0, 200, 0.007517)])))
+
+
+@pytest.mark.parametrize("sku_id, used, text", [
+    ("Places API|Place Details", None, "5,000 free a month, then £12.78 per 1,000; £10.22 per 1,000 from 100,000"),
+    ("Places API|Place Details", 57178,
+     "5,000 free a month, then £12.78 per 1,000; £10.22 per 1,000 from 100,000 (this month 57,178 of 100,000)"),
+    ("Places API|Place Details", 30000, "5,000 free a month, then £12.78 per 1,000; £10.22 per 1,000 from 100,000"),
+    ("Places API|Place Details", 3000, "5,000 free a month, then £12.78 per 1,000; £10.22 per 1,000 from 100,000"),
+    ("BigQuery|Analysis", 1.54, "1 TiB free a month, then £4.70 per TiB"),
+    ("Vertex AI|Gemini Flash Lite Output", None, "£1.88 per 1M"),
+    ("Cloud Logging|Log Storage cost", None, "50 GiB free a month per project, then £0.376 per GiB"),
+    ("Places API|Basic Data", None, "Free"),
+    ("BigQuery|Streaming Insert", None, "£0.0075 per 200 MiB"),
+])
+def test_list_price_text(prices, sku_id, used, text):
+    assert api_usage.list_price_text(prices[sku_id], used) == text
+
+
+def test_free_allowance(prices):
+    assert api_usage.free_allowance(prices["Places API|Place Details"]) == 5000
+    assert api_usage.free_allowance(prices["Vertex AI|Gemini Flash Lite Output"]) is None   # never free
+    assert api_usage.free_allowance(prices["Places API|Basic Data"]) is None                # always free
+
+
+def test_allowance_table_statuses_per_account_and_per_project(prices):
+    frame = api_usage.usage_frame(pd.DataFrame([
+        places(date(2026, 11, 1), 3000, 0.0), places(date(2026, 11, 2), 3000, 12.0),     # used up on 2 Nov
+        places(date(2026, 10, 30), 99000, 1000.0),                                       # last month: ignored
+        row(date(2026, 11, 3), "Geocoding API", "Geocoding", "count", 8500, 0.0),        # 85%
+        row(date(2026, 11, 4), "Geocoding API", "Geocoding", "count", 100, 0.0, account="JGP account",
+            currency="GBP", project="Site monitoring"),                                  # same SKU, other account
+        row(date(2026, 11, 5), "Cloud Logging", "Log Storage cost", "gibibyte", 30, 0.0, account="JGP account",
+            currency="GBP", project="Site monitoring"),
+        row(date(2026, 11, 5), "Cloud Logging", "Log Storage cost", "gibibyte", 10, 0.0, account="JGP account",
+            currency="GBP", project="Profile Matching"),
+        row(date(2026, 11, 6), "Vertex AI", "Gemini Flash Lite Output", "count", 9000, 0.02),  # no allowance
+    ]))
+    table = api_usage.allowance_table(frame, prices, TODAY)
+    assert table[["Account", "SKU", "Free allowance", "Used this month", "Status"]].values.tolist() == [
+        ["Jobiqo account", "Place Details", "5,000 a month", "6,000", "🔴 Used up on 2 Nov"],
+        ["Jobiqo account", "Geocoding", "10,000 a month", "8,500", "🟠 85% used"],
+        ["JGP account · Site monitoring", "Log Storage cost", "50 GiB a month", "30 GiB", "🟢 60% used"],
+        ["JGP account · Profile Matching", "Log Storage cost", "50 GiB a month", "10 GiB", "🟢 20% used"],
+        ["JGP account", "Geocoding", "10,000 a month", "100", "🟢 1% used"],
+    ]
+    pa.Table.from_pandas(table)
+
+
+def test_allowance_table_empty_month(prices):
+    frame = api_usage.usage_frame(pd.DataFrame([places(date(2026, 10, 3), 10, 0.0)]))
+    table = api_usage.allowance_table(frame, prices, TODAY)
+    assert table.empty and list(table.columns) == api_usage.ALLOWANCE_COLUMNS
+    pa.Table.from_pandas(table)
+
+
+def test_sku_table_gets_a_list_price_only_when_split_by_sku(frame, prices):
+    window = api_usage.period_window(TODAY, 30)
+    table = api_usage.usage_table(frame, "SKU", window, prices, TODAY)
+    by_sku = dict(zip(table["SKU"], table["List price"]))
+    assert by_sku["Place Details"].startswith("5,000 free a month")
+    assert by_sku["Active Logical Storage"] == DASH                  # not in the price list
+    assert "List price" not in api_usage.usage_table(frame, "API", window, prices, TODAY).columns
+    pa.Table.from_pandas(table)
+
+
+def test_month_usage_takes_the_busiest_account(prices):
+    frame = api_usage.usage_frame(pd.DataFrame([
+        row(date(2026, 11, 3), "Geocoding API", "Geocoding", "count", 8500, 0.0),
+        row(date(2026, 11, 4), "Geocoding API", "Geocoding", "count", 100, 0.0, account="JGP account", currency="GBP"),
+    ]))
+    assert api_usage.month_usage(frame, prices, TODAY) == {"Geocoding API|Geocoding": 8500.0}

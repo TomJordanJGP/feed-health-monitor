@@ -151,16 +151,20 @@ def _change_text(current: float, previous) -> str:
     return f"{'▲' if change > 0 else '▼'} {abs(change):.0%}"
 
 
-def usage_table(f: pd.DataFrame, split: str, window: Window) -> pd.DataFrame:
+def usage_table(f: pd.DataFrame, split: str, window: Window, prices: dict | None = None,
+                today: date | None = None) -> pd.DataFrame:
     """One row per value of the split in the window, biggest cost first. Usage, price and free
-    usage only where the row has a single pricing unit (calls and TiB don't add up)."""
+    usage only where the row has a single pricing unit (calls and TiB don't add up). Split by SKU
+    with `prices` (from price_lists) and `today`, it adds Google's list price for each SKU."""
     cols = SPLITS[split]
+    with_list = split == "SKU" and prices is not None and today is not None
+    columns = TABLE_COLUMNS + (["List price"] if with_list else [])
     current = _between(f, window.start, window.end)
     if current.empty:
-        return pd.DataFrame(columns=cols + TABLE_COLUMNS)
+        return pd.DataFrame(columns=cols + columns)
     grouped = current.groupby(cols, dropna=False).agg(
         cost=("cost_gbp", "sum"), units=("units", "sum"), free=("free_units", "sum"),
-        n_units=("unit", "nunique"), unit=("unit", "first")).reset_index()
+        n_units=("unit", "nunique"), unit=("unit", "first"), sku_id=("sku_id", "first")).reset_index()
     previous = _between(f, window.prev_start, window.prev_end).groupby(cols, dropna=False)["cost_gbp"].sum()
     total = grouped["cost"].sum()
     grouped = grouped.sort_values(["cost", *cols], ascending=[False, *[True] * len(cols)]).reset_index(drop=True)
@@ -178,9 +182,135 @@ def usage_table(f: pd.DataFrame, split: str, window: Window) -> pd.DataFrame:
         }
 
     details = pd.DataFrame([per_row(r) for _, r in grouped.iterrows()], columns=TABLE_COLUMNS)
+    if with_list:
+        used = month_usage(f, prices, today)
+        details["List price"] = [
+            list_price_text(prices[sku], used.get(sku)) if sku in prices else DASH for sku in grouped["sku_id"]]
     table = pd.concat([grouped[cols].reset_index(drop=True), details], axis=1)
     table["Share"] = table["Share"].astype(float)
     return table
+
+
+# --------------------------------------------------------------------------- list prices
+
+INTERVAL_WORDS = {"MONTHLY": "a month", "DAILY": "a day"}
+UNIT_NAMES = {  # Google's pricing unit -> (plural suffix after an amount, singular after "per")
+    "count": ("", ""), "tebibyte": (" TiB", "TiB"), "gibibyte": (" GiB", "GiB"), "mebibyte": (" MiB", "MiB"),
+    "gibibyte month": (" GiB-months", "GiB-month"), "gibibyte hour": (" GiB-hours", "GiB-hour"),
+    "gibibyte second": (" GiB-seconds", "GiB-second"), "hour": (" hours", "hour"), "minute": (" minutes", "minute"),
+    "second": (" seconds", "second"), "month": (" months", "month"),
+}
+ALLOWANCE_ORANGE = 0.8
+ALLOWANCE_COLUMNS = ["Account", "API", "SKU", "Free allowance", "Used this month", "Used %", "Status"]
+
+
+def price_lists(rows: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """billing_data.v_sku_prices rows -> {sku_id: its tiers in order}."""
+    rows = rows.copy()
+    for col in ("tier_start", "per_quantity", "price_gbp"):
+        rows[col] = pd.to_numeric(rows[col], errors="coerce").astype(float)
+    rows = rows.sort_values(["sku_id", "tier_index"])
+    return {sku: tiers.reset_index(drop=True) for sku, tiers in rows.groupby("sku_id")}
+
+
+def free_allowance(tiers: pd.DataFrame) -> float | None:
+    """The free amount per period: a first tier priced 0 followed by a paid one. None if the SKU
+    is always free or never free."""
+    if len(tiers) > 1 and tiers["price_gbp"].iloc[0] == 0 and (tiers["price_gbp"].iloc[1:] > 0).any():
+        return float(tiers["tier_start"].iloc[1])
+    return None
+
+
+def _quantity(amount: float, unit) -> str:
+    """An amount in words: whole numbers without decimals (1 TiB, 5,000), others as _amount."""
+    text = f"{int(amount):,}" if float(amount).is_integer() else _amount(amount)
+    return f"{text}{UNIT_NAMES.get(unit, (f' {unit}', unit))[0]}"
+
+
+def _per(quantity: float, unit) -> str:
+    name = UNIT_NAMES.get(unit, (f" {unit}", unit))[1]
+    if unit == "count":
+        if quantity == 1:
+            return "each"
+        return f"per {quantity / 1e6:g}M" if quantity >= 1e6 and quantity % 1e6 == 0 else f"per {quantity:,.0f}"
+    return f"per {name}" if quantity == 1 else f"per {quantity:,.0f} {name}"
+
+
+def list_price_text(tiers: pd.DataFrame, used: float | None = None) -> str:
+    """Google's tiers in words: '5,000 free a month, then £12.78 per 1,000; £10.22 per 1,000 from
+    100,000'. With this month's usage, notes how close it is to a cheaper tier."""
+    unit = tiers["unit"].iloc[0]
+    paid = tiers[tiers["price_gbp"] > 0]
+    if paid.empty:
+        return "Free"
+    rates = []
+    for _, t in paid.iterrows():
+        rate = f"{money(t['price_gbp'])} {_per(t['per_quantity'], unit)}"
+        rates.append(rate if t["tier_start"] == paid["tier_start"].iloc[0] else f"{rate} from {_quantity(t['tier_start'], unit)}")
+    free = free_allowance(tiers)
+    if free is not None:
+        scope = " per project" if tiers["aggregation_level"].iloc[0] == "PROJECT" else ""
+        interval = INTERVAL_WORDS.get(tiers["aggregation_interval"].iloc[0], "")
+        rates[0] = f"{_quantity(free, unit)} free {interval}{scope}, then {rates[0]}"
+    text = "; ".join(rates)
+    if used:
+        current = tiers[tiers["tier_start"] <= used].iloc[-1]
+        cheaper = tiers[(tiers["tier_start"] > used) & (tiers["price_gbp"] < current["price_gbp"])]
+        if current["price_gbp"] > 0 and not cheaper.empty and used >= cheaper["tier_start"].iloc[0] / 2:
+            text += f" (this month {_quantity(used, unit)} of {_quantity(cheaper['tier_start'].iloc[0], unit)})"
+    return text
+
+
+def _allowance_groups(rows: pd.DataFrame, tiers: pd.DataFrame) -> list[str]:
+    """Allowances count per billing account, or per project where Google says so."""
+    return ["account", "Project"] if tiers["aggregation_level"].iloc[0] == "PROJECT" else ["account"]
+
+
+def month_usage(f: pd.DataFrame, prices: dict, today: date) -> dict[str, float]:
+    """Per SKU: the most any one account (or project) has used this month, where its tiers count."""
+    month = _between(f, today.replace(day=1), today)
+    out = {}
+    for sku, rows in month.groupby("sku_id"):
+        if sku in prices:
+            out[sku] = float(rows.groupby(_allowance_groups(rows, prices[sku]))["units"].sum().max())
+    return out
+
+
+def allowance_table(f: pd.DataFrame, prices: dict, today: date) -> pd.DataFrame:
+    """Every free allowance used this month, per billing account (or project), most used first:
+    🟢 under 80%, 🟠 80% or more, 🔴 used up (with the day it ran out)."""
+    rows_out = []
+    for sku, rows in _between(f, today.replace(day=1), today).groupby("sku_id"):
+        tiers = prices.get(sku)
+        free = free_allowance(tiers) if tiers is not None else None
+        if free is None:
+            continue
+        if tiers["aggregation_interval"].iloc[0] == "DAILY":
+            rows = rows[rows["day"] == pd.Timestamp(today)]
+        keys = _allowance_groups(rows, tiers)
+        for key, group in rows.groupby(keys):
+            used = float(group["units"].sum())
+            if used <= 0:
+                continue
+            share = used / free
+            if share >= 1:
+                daily = group.groupby("day")["units"].sum().cumsum()
+                status = f"🔴 Used up on {daily[daily >= free].index[0]:%-d %b}"
+            else:
+                status = f"{'🟠' if share >= ALLOWANCE_ORANGE else '🟢'} {share:.0%} used"
+            key = key if isinstance(key, tuple) else (key,)
+            interval = INTERVAL_WORDS.get(tiers["aggregation_interval"].iloc[0], "")
+            rows_out.append({
+                "Account": " · ".join(key),
+                "API": group["API"].iloc[0], "SKU": group["SKU"].iloc[0],
+                "Free allowance": f"{_quantity(free, tiers['unit'].iloc[0])} {interval}".strip(),
+                "Used this month": _quantity(used, tiers["unit"].iloc[0]),
+                "Used %": round(share * 100, 1),
+                "Status": status,
+            })
+    table = pd.DataFrame(rows_out, columns=ALLOWANCE_COLUMNS)
+    table["Used %"] = table["Used %"].astype(float)
+    return table.sort_values(["Used %", "API", "SKU"], ascending=[False, True, True]).reset_index(drop=True)
 
 
 def tiles(f: pd.DataFrame, today: date) -> dict:
