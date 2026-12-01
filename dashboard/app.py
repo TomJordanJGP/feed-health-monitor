@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import altair as alt
@@ -336,16 +336,27 @@ with tab_api:
                     f"No new billing data for the {fresh['account']} for {helpers.age_label(fresh['hours'])}. "
                     + FRESHNESS_HINTS.get(fresh["account"], ""))
 
-        a1, a2, a3 = st.columns([2, 3, 2])
-        period = a1.selectbox("Period", list(api_usage.PERIODS), index=1)
-        projects = a2.multiselect("Project", sorted(usage["Project"].unique()), placeholder="All projects")
-        split = a3.selectbox("Split by", list(api_usage.SPLITS))
         today = now_utc.date()
+        periods = api_usage.period_options(usage["day"].min().date(), today)
+        a1, a2, a3, a4 = st.columns([2.2, 2.4, 2.4, 1.6])
+        period_label = a1.selectbox("Period", list(periods), index=1,
+                                    help="A rolling window, or a calendar month to review what it cost and why.")
+        period = periods[period_label]
+        projects = a2.multiselect("Project", sorted(usage["Project"].unique()), placeholder="All projects")
+        apis = a3.multiselect("API", sorted(usage["API"].unique()), placeholder="All APIs")
+        split = a4.selectbox("Split by", list(api_usage.SPLITS))
+        past_month = isinstance(period, date) and period != today.replace(day=1)
+        month_start, month_end = api_usage.allowance_month(period, today)
+        month_name = f"{month_start:%B %Y}"
         # Allowances and price tiers count per billing account, so they use every project's usage
-        month_used = api_usage.month_usage(usage, prices, today) if prices else None
-        allowances = api_usage.allowance_table(usage, prices, today) if prices else None
+        month_used = api_usage.month_usage(usage, prices, month_start, month_end) if prices else None
+        allowances = api_usage.allowance_table(usage, prices, month_start, month_end) if prices else None
         if projects:
             usage = usage[usage["Project"].isin(projects)]
+        if apis:
+            usage = usage[usage["API"].isin(apis)]
+            if allowances is not None:
+                allowances = allowances[allowances["API"].isin(apis)].reset_index(drop=True)
 
         tile = api_usage.tiles(usage, today)
         t1, t2, t3 = st.columns(3)
@@ -384,21 +395,27 @@ with tab_api:
             st.caption(" ".join(notes))
 
         if allowances is not None:
-            st.subheader("Free allowances this month")
+            st.subheader(f"Free allowances, {month_name}" if past_month else "Free allowances this month")
             if allowances.empty:
-                st.info("No free allowance has been used yet this month.")
+                st.info(f"No free allowance was used in {month_name}." if past_month
+                        else "No free allowance has been used yet this month.")
             else:
                 st.dataframe(allowances, hide_index=True, width="stretch",
                              height=min(35 * (len(allowances) + 1) + 3, 420),
-                             column_config={"Used %": st.column_config.ProgressColumn(
-                                 "Used %", min_value=0, max_value=100, format="%.0f%%")})
+                             column_config={"Status": st.column_config.TextColumn(width="medium"),
+                                            "Used %": st.column_config.ProgressColumn(
+                                                "Used %", min_value=0, max_value=100, format="%.0f%%")})
             st.caption("Google's free usage each month, per billing account (Cloud Logging: per project), for every "
-                       "project whatever the filter above. 🟠 at 80%; 🔴 once used up, with the day it ran out: "
-                       "from then on that SKU is paid. Google resets allowances at midnight US Pacific time, so "
-                       "around the 1st the days here (UTC) can be a few hours out.")
+                       "project whatever the Project filter (the API filter does apply). Pick a month under Period to "
+                       "see an earlier one. 🟠 at 80%; 🔴 once used up, with the day it ran out: from then on that "
+                       "SKU is paid. Google resets allowances at midnight US Pacific time, so around the 1st the days "
+                       "here (UTC) can be a few hours out."
+                       + (" Allowances come from Google's current price list: if Google has changed one since, this "
+                          "month shows today's." if past_month else ""))
 
         if not chart_rows.empty:
-            table = api_usage.usage_table(usage, split, window, prices, month_used)
+            table = api_usage.usage_table(usage, split, window, prices, month_used,
+                                          f"in {month_start:%B}" if past_month else "this month")
             st.dataframe(table, hide_index=True, width="stretch", height=min(35 * (len(table) + 1) + 3, 600),
                          column_config={"Cost (£)": st.column_config.NumberColumn(format="accounting"),
                                         "Share": st.column_config.NumberColumn(format="%.1f%%")})
@@ -408,10 +425,10 @@ with tab_api:
             "exchange rates. Costs are net of any credits. **Usage, Price, Free usage:** shown where a row has one "
             "unit (calls and TiB don't add up). **Price** is the effective rate on paid usage. **Free usage:** "
             "usage Google charged nothing for, such as a monthly free allowance. **vs previous period:** against "
-            "the same number of days just before. **Caller:** the API key and whether it's called from a browser "
+            "the same number of days just before, or for a calendar month, the whole month before. **Caller:** the API key and whether it's called from a browser "
             "or a server; for BigQuery, scheduled queries and Looker Studio reports. Google doesn't say which "
             "account ran other queries, so they're grouped as Other BigQuery use. **List price** (split by SKU): "
-            "Google's current tiers from the JGP account's price list, with this month's usage when it's near a "
+            "Google's current tiers from the JGP account's price list, with the month's usage when it's near a "
             "cheaper tier. Jobiqo's account paid exactly these list prices in November 2026.")
 
 st.caption(f"Dataset `{settings.bq_project}.{DATASET}` · statuses as of {helpers.uk_time(last_run)} UK time")

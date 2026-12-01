@@ -71,12 +71,12 @@ def test_period_window_and_previous_period():
     (date(2027, 1, 15), date(2026, 2, 1), date(2025, 2, 1), date(2026, 1, 31)),
 ])
 def test_twelve_months_start_on_the_first_of_a_month(today, start, prev_start, prev_end):
-    window, monthly = api_usage.window_for("Last 12 months", today)
+    window, monthly = api_usage.window_for(None, today)
     assert monthly and (window.start, window.end, window.prev_start, window.prev_end) == (start, today, prev_start, prev_end)
 
 
 def test_day_periods_are_charted_by_day():
-    window, monthly = api_usage.window_for("Last 90 days", TODAY)
+    window, monthly = api_usage.window_for(90, TODAY)
     assert not monthly and window == api_usage.period_window(TODAY, 90)
 
 
@@ -274,7 +274,7 @@ def test_allowance_table_statuses_per_account_and_per_project(prices):
             currency="GBP", project="Profile Matching"),
         row(date(2026, 11, 6), "Vertex AI", "Gemini Flash Lite Output", "count", 9000, 0.02),  # no allowance
     ]))
-    table = api_usage.allowance_table(frame, prices, TODAY)
+    table = api_usage.allowance_table(frame, prices, date(2026, 11, 1), TODAY)
     assert table[["Account", "SKU", "Free allowance", "Used this month", "Status"]].values.tolist() == [
         ["Jobiqo account", "Place Details", "5,000 a month", "6,000", "🔴 Used up on 2 Nov"],
         ["Jobiqo account", "Geocoding", "10,000 a month", "8,500", "🟠 85% used"],
@@ -287,7 +287,7 @@ def test_allowance_table_statuses_per_account_and_per_project(prices):
 
 def test_allowance_table_empty_month(prices):
     frame = api_usage.usage_frame(pd.DataFrame([places(date(2026, 10, 3), 10, 0.0)]))
-    table = api_usage.allowance_table(frame, prices, TODAY)
+    table = api_usage.allowance_table(frame, prices, date(2026, 11, 1), TODAY)
     assert table.empty and list(table.columns) == api_usage.ALLOWANCE_COLUMNS
     pa.Table.from_pandas(table)
 
@@ -313,10 +313,62 @@ def test_month_usage_takes_the_busiest_account(prices):
         row(date(2026, 11, 3), "Geocoding API", "Geocoding", "count", 8500, 0.0),
         row(date(2026, 11, 4), "Geocoding API", "Geocoding", "count", 100, 0.0, account="JGP account", currency="GBP"),
     ]))
-    assert api_usage.month_usage(frame, prices, TODAY) == {"Geocoding API|Geocoding": 8500.0}
+    assert api_usage.month_usage(frame, prices, date(2026, 11, 1), TODAY) == {"Geocoding API|Geocoding": 8500.0}
 
 
 def test_sku_missing_from_the_price_list_shows_a_dash(frame, prices):
     del prices["Geocoding API|Geocoding"]
     table = api_usage.usage_table(frame, "SKU", api_usage.period_window(TODAY, 30), prices)
     assert table.loc[table["SKU"] == "Geocoding", "List price"].iloc[0] == DASH
+
+
+
+# --------------------------------------------------------------------------- calendar months
+
+def test_period_options_list_every_month_with_data_newest_first():
+    options = api_usage.period_options(date(2025, 4, 16), date(2026, 12, 1))
+    labels = list(options)
+    assert labels[:4] == list(api_usage.PERIODS)
+    assert labels[4] == "This month (December 2026)" and options[labels[4]] == date(2026, 12, 1)
+    assert labels[5] == "November 2026" and options["November 2026"] == date(2026, 11, 1)
+    assert labels[-1] == "April 2025" and len(labels) == 4 + 21
+
+
+@pytest.mark.parametrize("month, today, window", [
+    (date(2026, 11, 1), date(2026, 12, 1), (date(2026, 11, 1), date(2026, 11, 30), date(2026, 10, 1), date(2026, 10, 31))),
+    (date(2026, 12, 1), date(2026, 12, 1), (date(2026, 12, 1), date(2026, 12, 1), date(2026, 11, 1), date(2026, 11, 30))),
+    (date(2027, 3, 1), date(2027, 6, 1), (date(2027, 3, 1), date(2027, 3, 31), date(2027, 2, 1), date(2027, 2, 28))),
+    (date(2027, 1, 1), date(2027, 6, 1), (date(2027, 1, 1), date(2027, 1, 31), date(2026, 12, 1), date(2026, 12, 31))),
+])
+def test_a_calendar_month_compares_with_the_whole_month_before(month, today, window):
+    w, monthly = api_usage.window_for(month, today)
+    assert not monthly and (w.start, w.end, w.prev_start, w.prev_end) == window
+
+
+def test_allowance_month_follows_a_chosen_month_else_this_month():
+    today = date(2026, 12, 1)
+    assert api_usage.allowance_month(30, today) == (date(2026, 12, 1), today)
+    assert api_usage.allowance_month(None, today) == (date(2026, 12, 1), today)
+    assert api_usage.allowance_month(date(2026, 11, 1), today) == (date(2026, 11, 1), date(2026, 11, 30))
+
+
+def test_allowances_for_a_past_month_ignore_other_months(prices):
+    frame = api_usage.usage_frame(pd.DataFrame([
+        places(date(2026, 11, 2), 6000, 12.0),          # November: used up on 2 Nov
+        places(date(2026, 12, 1), 41, 0.0),             # December: 1%
+    ]))
+    november = api_usage.allowance_table(frame, prices, date(2026, 11, 1), date(2026, 11, 30))
+    assert november[["Status", "Used this month"]].values.tolist() == [["🔴 Used up on 2 Nov", "6,000"]]
+    december = api_usage.allowance_table(frame, prices, date(2026, 12, 1), date(2026, 12, 1))
+    assert december[["Status", "Used this month"]].values.tolist() == [["🟢 1% used", "41"]]
+
+
+def test_sku_table_for_a_past_month_names_the_month_in_the_tier_note(prices):
+    frame = api_usage.usage_frame(pd.DataFrame([places(date(2026, 11, 10), 57000, 666.0),
+                                                places(date(2026, 10, 10), 50000, 575.0)]))
+    window, _ = api_usage.window_for(date(2026, 11, 1), date(2026, 12, 1))
+    used = api_usage.month_usage(frame, prices, window.start, window.end)
+    table = api_usage.usage_table(frame, "SKU", window, prices, used, "in November")
+    row = table.iloc[0]
+    assert row["List price"].endswith("(in November 57,000 of 100,000)")
+    assert row["vs previous period"] == "▲ 16%"                      # 575 -> 666, the month before

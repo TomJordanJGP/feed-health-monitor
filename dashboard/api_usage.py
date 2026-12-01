@@ -64,10 +64,35 @@ def months_window(today: date, months: int) -> Window:
     return Window(start, today, _months_back(start, months), start - timedelta(days=1))
 
 
-def window_for(period: str, today: date) -> tuple[Window, bool]:
-    """The window for a PERIODS label, and whether to chart it by month."""
-    days = PERIODS[period]
-    return (months_window(today, 12), True) if days is None else (period_window(today, days), False)
+def _month_end(day: date) -> date:
+    return _months_back(day, -1) - timedelta(days=1)
+
+
+def period_options(first_day: date, today: date) -> dict[str, int | None | date]:
+    """The Period dropdown: the rolling PERIODS, then every calendar month with data, newest first
+    ("This month (December 2026)", "November 2026", ...). A month's value is its 1st."""
+    options: dict[str, int | None | date] = dict(PERIODS)
+    month = today.replace(day=1)
+    options[f"This month ({month:%B %Y})"] = month
+    while month > first_day.replace(day=1):
+        month = _months_back(month, 1)
+        options[f"{month:%B %Y}"] = month
+    return options
+
+
+def window_for(period: int | None | date, today: date) -> tuple[Window, bool]:
+    """The window for a period_options value, and whether to chart it by month. A calendar month
+    runs to its last day (or today) and compares with the whole month before."""
+    if isinstance(period, date):
+        previous = _months_back(period, 1)
+        return Window(period, min(_month_end(period), today), previous, _month_end(previous)), False
+    return (months_window(today, 12), True) if period is None else (period_window(today, period), False)
+
+
+def allowance_month(period: int | None | date, today: date) -> tuple[date, date]:
+    """The month the free-allowance panel shows: the chosen calendar month, else this month."""
+    start = period if isinstance(period, date) else today.replace(day=1)
+    return start, min(_month_end(start), today)
 
 
 def _key_label(suffix, platform, names: dict) -> str | None:
@@ -155,11 +180,11 @@ def _change_text(current: float, previous) -> str:
 
 
 def usage_table(f: pd.DataFrame, split: str, window: Window, prices: dict | None = None,
-                month_used: dict | None = None) -> pd.DataFrame:
+                month_used: dict | None = None, month_label: str = "this month") -> pd.DataFrame:
     """One row per value of the split in the window, biggest cost first. Usage, price and free
     usage only where the row has a single pricing unit (calls and TiB don't add up). Split by SKU
     with `prices` (from price_lists), it adds Google's list price for each SKU; `month_used`
-    (from month_usage) adds how close this month is to a cheaper tier."""
+    (from month_usage, for the month called `month_label`) adds how close it came to a cheaper tier."""
     cols = SPLITS[split]
     with_list = split == "SKU" and prices is not None
     # List price sits next to Price, so what was paid and Google's list compare side by side
@@ -192,7 +217,8 @@ def usage_table(f: pd.DataFrame, split: str, window: Window, prices: dict | None
     if with_list:
         used = month_used or {}
         details["List price"] = [
-            list_price_text(prices[sku], used.get(sku)) if sku in prices else DASH for sku in grouped["sku_id"]]
+            list_price_text(prices[sku], used.get(sku), month_label) if sku in prices else DASH
+            for sku in grouped["sku_id"]]
     table = pd.concat([grouped[cols].reset_index(drop=True), details[columns]], axis=1)
     table["Share"] = table["Share"].astype(float)
     return table
@@ -248,9 +274,9 @@ def _per(quantity: float, unit) -> str:
     return f"per {name}" if quantity == 1 else f"per {quantity:,.0f} {name}"
 
 
-def list_price_text(tiers: pd.DataFrame, used: float | None = None) -> str:
+def list_price_text(tiers: pd.DataFrame, used: float | None = None, month_label: str = "this month") -> str:
     """Google's tiers in words: '5,000 free a month, then £12.78 per 1,000; £10.22 per 1,000 from
-    100,000'. With this month's usage, notes how close it is to a cheaper tier."""
+    100,000'. With a month's usage, notes how close it came to a cheaper tier."""
     unit = tiers["unit"].iloc[0]
     paid = tiers[tiers["price_gbp"] > 0]
     if paid.empty:
@@ -269,7 +295,7 @@ def list_price_text(tiers: pd.DataFrame, used: float | None = None) -> str:
         current = tiers[tiers["tier_start"] <= used].iloc[-1]
         cheaper = tiers[(tiers["tier_start"] > used) & (tiers["price_gbp"] < current["price_gbp"])]
         if current["price_gbp"] > 0 and not cheaper.empty and used >= cheaper["tier_start"].iloc[0] / 2:
-            text += f" (this month {_quantity(used, unit)} of {_quantity(cheaper['tier_start'].iloc[0], unit)})"
+            text += f" ({month_label} {_quantity(used, unit)} of {_quantity(cheaper['tier_start'].iloc[0], unit)})"
     return text
 
 
@@ -278,9 +304,10 @@ def _allowance_groups(rows: pd.DataFrame, tiers: pd.DataFrame) -> list[str]:
     return ["account", "Project"] if tiers["aggregation_level"].iloc[0] == "PROJECT" else ["account"]
 
 
-def month_usage(f: pd.DataFrame, prices: dict, today: date) -> dict[str, float]:
-    """Per SKU: the most any one account (or project) has used this month, where its tiers count."""
-    month = _between(f, today.replace(day=1), today)
+def month_usage(f: pd.DataFrame, prices: dict, start: date, end: date) -> dict[str, float]:
+    """Per SKU: the most any one account (or project) used from `start` to `end` (a month, or this
+    month so far), where its tiers count."""
+    month = _between(f, start, end)
     out = {}
     for sku, rows in month.groupby("sku_id"):
         if sku in prices:
@@ -288,17 +315,18 @@ def month_usage(f: pd.DataFrame, prices: dict, today: date) -> dict[str, float]:
     return out
 
 
-def allowance_table(f: pd.DataFrame, prices: dict, today: date) -> pd.DataFrame:
-    """Every free allowance used this month, per billing account (or project), most used first:
-    🟢 under 80%, 🟠 80% or more, 🔴 used up (with the day it ran out)."""
+def allowance_table(f: pd.DataFrame, prices: dict, start: date, end: date) -> pd.DataFrame:
+    """Every free allowance used from `start` to `end` (a month, or this month so far), per billing
+    account (or project), most used first: 🟢 under 80%, 🟠 80% or more, 🔴 used up (with the day
+    it ran out)."""
     rows_out = []
-    for sku, rows in _between(f, today.replace(day=1), today).groupby("sku_id"):
+    for sku, rows in _between(f, start, end).groupby("sku_id"):
         tiers = prices.get(sku)
         free = free_allowance(tiers) if tiers is not None else None
         if free is None:
             continue
-        if tiers["aggregation_interval"].iloc[0] == "DAILY":
-            rows = rows[rows["day"] == pd.Timestamp(today)]
+        if tiers["aggregation_interval"].iloc[0] == "DAILY":  # a daily allowance: its last day
+            rows = rows[rows["day"] == rows["day"].max()]
         keys = _allowance_groups(rows, tiers)
         for key, group in rows.groupby(keys):
             used = float(group["units"].sum())
