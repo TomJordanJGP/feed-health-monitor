@@ -9,6 +9,7 @@ and checks the staff group before anything is read.
 """
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 from datetime import date, datetime, timezone
@@ -24,6 +25,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # project root,
 
 from dashboard import access, api_usage, helpers  # noqa: E402
 from feed_health.config import load_settings  # noqa: E402
+
+# Streamlit re-runs this file on every interaction but keeps imported modules in memory. After a
+# push, Streamlit Cloud ran the new app.py against the old api_usage ("no attribute
+# 'period_options'", 2026-12-01). Reloading the pure display modules (helpers first: api_usage
+# imports from it) keeps them in step with this file; they're small, so it costs milliseconds.
+helpers = importlib.reload(helpers)
+api_usage = importlib.reload(api_usage)
 
 LOGO = "https://media.jobsgopublic.com/wp-content/uploads/2025/10/JGP-Logo_RGB.png"
 SCOPES = ["https://www.googleapis.com/auth/bigquery"]
