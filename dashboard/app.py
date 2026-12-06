@@ -24,7 +24,7 @@ from google.oauth2.service_account import Credentials
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # project root, for feed_health/dashboard
 
-from dashboard import access, api_usage, helpers, vertex  # noqa: E402
+from dashboard import access, api_usage, cv_parsing, helpers, vertex  # noqa: E402
 from feed_health.config import load_settings  # noqa: E402
 
 # Streamlit re-runs this file on every interaction but keeps imported modules in memory. After a
@@ -34,6 +34,7 @@ from feed_health.config import load_settings  # noqa: E402
 helpers = importlib.reload(helpers)
 api_usage = importlib.reload(api_usage)
 vertex = importlib.reload(vertex)
+cv_parsing = importlib.reload(cv_parsing)  # after vertex: it imports from it
 
 LOGO = "https://media.jobsgopublic.com/wp-content/uploads/2025/10/JGP-Logo_RGB.png"
 SCOPES = ["https://www.googleapis.com/auth/bigquery"]
@@ -55,6 +56,8 @@ DATASET = os.environ.get("FEED_HEALTH_DASHBOARD_DATASET", "feed_health")
 # Both Cloud Billing exports in one shape, in GBP (the view's SQL is kept out of this public repo)
 BILLING_VIEW = f"{settings.bq_project}.billing_data.v_api_usage"
 PRICES_VIEW = f"{settings.bq_project}.billing_data.v_sku_prices"  # Google's latest price list
+CV_LOG = f"{settings.bq_project}.billing_data.cv_parsing_log"  # one row per Gemini call, written by the CV API
+CV_WIZARD = f"{settings.bq_project}.billing_data.cv_wizard_ga4_hourly"  # GA4 CV wizard counts, copied every 2 h
 
 
 def credentials(scopes: list[str]) -> Credentials:
@@ -112,6 +115,24 @@ def vertex_series(metric: str) -> dict[str, list[dict]]:
     return {project: vertex.fetch_series(monitoring(), project, metric, now) for project in vertex.PROJECTS}
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def cv_log_rows() -> pd.DataFrame:
+    """Every CV parsing call logged since logging began (a few hundred a day)."""
+    sql = (f"SELECT request_id, cv_id, model_version, prompt_token_count, candidates_token_count, "
+           f"thoughts_token_count, total_token_count, finish_reason, response_date, ingested_at FROM `{CV_LOG}` "
+           f"WHERE response_date >= TIMESTAMP '{cv_parsing.LIVE_FROM:%Y-%m-%d %H:%M:%S}+00'")
+    return client().query_and_wait(sql).to_dataframe(create_bqstorage_client=False)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def cv_wizard_rows() -> pd.DataFrame:
+    """GA4's CV wizard counts per board and hour (a scheduled query copies them every 2 hours: the
+    dashboard's account can't read Jobiqo's GA4 export)."""
+    sql = (f"SELECT board, hour, import_views, personal_info, completed FROM `{CV_WIZARD}` "
+           f"WHERE hour >= TIMESTAMP '{cv_parsing.LIVE_FROM:%Y-%m-%d %H:%M:%S}+00'")
+    return client().query_and_wait(sql).to_dataframe(create_bqstorage_client=False)
+
+
 def api_key_names() -> dict:
     """Optional friendly names for API keys, by their last 4 characters: the app's secrets
     [api_usage_names], e.g. Ab12 = "Website location search". Never in this public repo."""
@@ -151,8 +172,9 @@ if monitor != "green":
         f"The monitor hasn't recorded a check for {helpers.age_label(minutes / 60)}. The figures below may be "
         "out of date: check the collector's GitHub Action (TomJordanJGP/feed-health-monitor).")
 
-tab_status, tab_summary, tab_new, tab_employers, tab_dups, tab_companies, tab_api, tab_vertex = st.tabs(
-    ["Feed status", "Summary", "New vacancies", "Employers", "Duplicates", "Companies", "API usage", "Vertex AI"])
+(tab_status, tab_summary, tab_new, tab_employers, tab_dups, tab_companies, tab_api, tab_vertex,
+ tab_cv) = st.tabs(["Feed status", "Summary", "New vacancies", "Employers", "Duplicates", "Companies", "API usage",
+                    "Vertex AI", "CV parsing"])
 
 
 def number(value) -> str:
@@ -605,6 +627,209 @@ with tab_vertex:
             "tokens × the average price Google has billed us for that model and project (blending any free usage and "
             "global/regional rates), so it should match the bill to within a penny; tokens Google bills as cached "
             "are counted at the full input price. Costs are read live (refreshed every 15 minutes); the API usage "
-            "tab shows the billed cost once the billing export has it.")
+            "tab shows the billed cost once the billing export has it. The **CV parsing** tab shows CV parsing one "
+            "CV at a time, from the CV parsing API's own log.")
+
+# --------------------------------------------------------------------------- CV parsing
+
+# validated as a set (adjacent CVD ΔE 12.8, normal-vision ΔE 25.6); orange is under 3:1 on white,
+# so every chart also has tooltips and the tables carry the numbers
+PURPLE, ORANGE, TEAL = "#643791", "#f28c28", "#2a9d8f"
+CV_FORMATS = {"First parsed (UK)": "{:%a %d %b, %H:%M}", "Last parsed (UK)": "{:%a %d %b, %H:%M}",
+              "CV input tokens": COUNT, "Thinking tokens": COUNT, "Answer tokens": COUNT, "Cost (£)": POUNDS_4}
+
+
+def cv_table(table: pd.DataFrame, max_height: int) -> None:
+    st.dataframe(table.style.format(CV_FORMATS, na_rep=helpers.DASH), hide_index=True, width="stretch",
+                 height=min(35 * (len(table) + 1) + 3, max_height))
+
+
+with tab_cv:
+    try:
+        cv_log = cv_log_rows()
+    except Exception as exc:  # keep the other tabs working
+        cv_log = None
+        st.error(f"Couldn't read the CV parsing log (`{CV_LOG}`): {exc}")
+
+    if cv_log is not None and cv_log.empty:
+        st.info("The CV parsing log has no calls yet.")
+    elif cv_log is not None:
+        try:
+            cv_billing = api_usage_rows()
+        except Exception as exc:  # the CVs still show; only costs need billing
+            cv_billing = None
+            st.warning(f"Couldn't load the billing data (`{BILLING_VIEW}`), so costs aren't shown: {exc}")
+        cv_calls = cv_parsing.prepare(cv_log, vertex.token_prices(cv_billing) if cv_billing is not None else {})
+        try:
+            google_calls = vertex.calls_frame(vertex_series(vertex.CALLS_METRIC))
+        except Exception as exc:
+            google_calls = None
+            st.warning(f"Couldn't read Google's own call count from Cloud Monitoring, so the log can't be checked "
+                       f"against it: {exc}")
+
+        c1, c2 = st.columns([2, 3])
+        cv_period = c1.selectbox("Period", list(cv_parsing.PERIODS), key="cv_period")
+        cv_models = c2.multiselect("Model", sorted(cv_calls["model_version"].dropna().unique()),
+                                   placeholder="All models", key="cv_models")
+        now_utc = datetime.now(timezone.utc)
+        start = cv_parsing.window_start(cv_period, now_utc)
+        calls = cv_parsing.within(cv_calls, start, cv_models)
+        last = cv_parsing.within(cv_calls, cv_parsing.LIVE_FROM, cv_models)["response_date"].max()
+
+        if calls.empty:
+            st.info(f"No CVs parsed in this period. The last was parsed {helpers.uk_time(last)} UK time.")
+        else:
+            tile = cv_parsing.tiles(calls)
+            hours_ago = (pd.Timestamp(now_utc) - last).total_seconds() / 3600
+            t = st.columns(6)
+            t[0].metric("CVs parsed", f"{tile['parsed']:,}", f"of {tile['sent']:,} CVs sent", delta_color="off",
+                        delta_arrow="off", help="Different CVs (by the CV's SHA-256) with at least one full answer, "
+                                                "however often each was sent.")
+            t[1].metric("Gemini calls", f"{tile['calls']:,}",
+                        f"{tile['repeats']:,} repeat sends ({tile['repeats'] / tile['calls']:.0%})", delta_color="off",
+                        delta_arrow="off", help="A repeat send is a CV that had already been sent, parsed again.")
+            t[2].metric("CVs not parsed", f"{tile['sent'] - tile['parsed']:,}",
+                        cv_parsing.not_parsed_text(tile["not_parsed"]), delta_color="off", delta_arrow="off",
+                        help="CVs with no full answer. **Blank:** the CV has content but Gemini answered with next to "
+                             "nothing (its finish reason still says STOP). **Empty file:** the board sent a CV with no "
+                             "content. **Stopped:** the finish reason isn't STOP (cut off or blocked).")
+            t[3].metric("Cost", helpers.DASH if pd.isna(tile["cost"]) else pounds(tile["cost"]),
+                        help="Tokens × the price Google has billed us for the model (thinking is billed as output), "
+                             "as on the Vertex AI tab.")
+            t[4].metric("Cost per CV", pence(tile["cost_per_cv"]),
+                        help="Every call, repeats and failed parses included, ÷ CVs parsed.")
+            t[5].metric("Last CV parsed", f"{helpers.age_label(hours_ago)} ago", f"{helpers.uk_time(last)} UK",
+                        delta_color="off", delta_arrow="off")
+
+            if google_calls is not None:
+                check = cv_parsing.log_check(calls, google_calls, start, cv_models)
+                delay = "" if check["delay_s"] is None else (
+                    f" Rows land in BigQuery about {check['delay_s']:,.0f} s after each answer.")
+                st.caption(f"**Is the log complete?** Google counted {check['google']:,} Gemini calls in this period "
+                           f"and the log has {check['logged']:,}. Google refused or errored {check['failed']:,} of "
+                           f"them; those never reach the log.{delay}")
+
+            bucket = "h" if (pd.Timestamp(now_utc) - start).total_seconds() <= 7 * 86400 else "D"
+            word = vertex.BUCKET_WORDS[bucket]
+            unit, axis_format, tip_format = TIME_UNITS[bucket]
+            when = alt.Tooltip(f"{unit}(time):T", title=f"{word.capitalize()} (UK)", format=tip_format)
+            left, right = st.columns([3, 2])
+            with left:
+                st.markdown(f"**Gemini calls per {word}: new CVs and repeat sends**")
+                sends = alt.Color("Send:N", scale=alt.Scale(domain=[cv_parsing.NEW, cv_parsing.REPEAT],
+                                                            range=[PURPLE, ORANGE]),
+                                  legend=alt.Legend(title=None, orient="bottom"))
+                st.altair_chart(alt.Chart(cv_parsing.over_time(calls, bucket)).mark_bar(stroke="white", strokeWidth=1)
+                                .encode(x=alt.X(f"{unit}(time):T", title=None,
+                                                axis=alt.Axis(format=axis_format, labelAngle=0, grid=False)),
+                                        y=alt.Y("sum(calls):Q", title="Calls"), color=sends,
+                                        order=alt.Order("Send:N", sort="ascending"),
+                                        tooltip=[when, "Send:N", alt.Tooltip("sum(calls):Q", title="Calls"),
+                                                 alt.Tooltip("sum(cost):Q", title="Cost (£)", format=",.3f")])
+                                .properties(height=300), width="stretch")
+            with right:
+                st.markdown("**CV wizard: from upload to finished CV**")
+                try:
+                    steps, boards = cv_parsing.funnel(cv_wizard_rows(), start, tile["parsed"])
+                    # headroom so the longest bar's number label isn't clipped at the chart edge
+                    widest = max(int(steps["Count"].max()), 1) * 1.15
+                    base = alt.Chart(steps).encode(
+                        y=alt.Y("Step:N", sort=None, title=None, axis=alt.Axis(labelLimit=260)),
+                        x=alt.X("Count:Q", title=None, scale=alt.Scale(domain=[0, widest], nice=False),
+                                axis=alt.Axis(grid=False, labels=False, ticks=False, domain=False)),
+                        tooltip=["Step:N", "Source:N", alt.Tooltip("Count:Q", format=",.0f")])
+                    st.altair_chart((base.mark_bar(color=PURPLE, cornerRadiusEnd=4, height=26)
+                                     + base.mark_text(align="left", dx=6, color="#191919").encode(text="Label:N"))
+                                    .properties(height=300), width="stretch")
+                    by_board = "; ".join(f"{r['Board']} {r['Import page']:,} / {r['Personal details']:,} / "
+                                         f"{r['Finished']:,}" for r in boards.to_dict("records"))
+                    st.caption("GA4 only counts visitors who accept cookies, so steps 1, 3 and 4 run low; the parse "
+                               f"log counts every CV. GA4 by board (steps 1 / 3 / 4): {by_board or helpers.DASH}. "
+                               "The parse log doesn't say which board a CV came from. GA4 is copied every 2 hours.")
+                except Exception as exc:
+                    st.warning(f"Couldn't read the GA4 CV wizard counts (`{CV_WIZARD}`): {exc}")
+
+            st.subheader("Where the tokens and the money go")
+            mix, per_call = cv_parsing.token_mix(calls)
+            m1, m2 = st.columns([3, 2])
+            with m1:
+                st.altair_chart(alt.Chart(mix).mark_bar(stroke="white", strokeWidth=2).encode(
+                    x=alt.X("Share:Q", stack="normalize", title=None, axis=alt.Axis(format="%", grid=False)),
+                    y=alt.Y("Measure:N", sort=["Tokens", "Cost"], title=None, scale=alt.Scale(paddingInner=0.25)),
+                    color=alt.Color("Part:N", scale=alt.Scale(domain=cv_parsing.PARTS, range=[TEAL, PURPLE, ORANGE]),
+                                    legend=alt.Legend(title=None, orient="bottom")),
+                    order=alt.Order("order:Q"),
+                    tooltip=["Measure:N", "Part:N", alt.Tooltip("Share:Q", format=".0%"),
+                             alt.Tooltip("Value:Q", title="Tokens / £", format=",.2f")])
+                    .properties(height=alt.Step(48)), width="stretch")
+            with m2:
+                share = per_call["thinking_cost_share"]
+                st.markdown(
+                    f"An average call reads **{per_call['input']:,.0f}** input tokens (about 2,000 of them are the "
+                    f"fixed instructions), thinks for **{per_call['thinking']:,.0f}** and answers with "
+                    f"**{per_call['answer']:,.0f}**. Thinking is billed at the output rate"
+                    + (f", so it is **{share:.0%} of the cost**." if share is not None else "."))
+
+            st.subheader("Cost")
+            daily = cv_parsing.daily_cost(calls, start, now_utc)
+            k1, k2 = st.columns([3, 2])
+            with k1:
+                st.altair_chart(alt.Chart(daily).mark_bar(color=PURPLE, cornerRadiusEnd=4).encode(
+                    x=alt.X("Day:N", sort=None, title=None, axis=alt.Axis(labelAngle=0, labelLimit=220),
+                            scale=alt.Scale(paddingInner=0.4)),
+                    y=alt.Y("cost:Q", title="Cost (£)"),
+                    tooltip=[alt.Tooltip("Day:N", title="Day (UK)"), alt.Tooltip("cvs:Q", title="CVs sent"),
+                             alt.Tooltip("calls:Q", title="Calls"), alt.Tooltip("cost:Q", title="Cost (£)", format=",.2f"),
+                             alt.Tooltip("per_cv:Q", title="Per CV sent (£)", format=",.4f")])
+                    .properties(height=220), width="stretch")
+            with k2:
+                bill = cv_parsing.bill_check(cv_calls, cv_billing, start, cv_models) if cv_billing is not None else None
+                if bill is None:
+                    st.caption("**Check against the bill:** none yet for this period. It needs a whole UTC day that "
+                               "is both logged (logging began mid-day on 4 Dec) and billed (the billing export runs "
+                               "about a day behind).")
+                else:
+                    days = (f"{bill['first_day']:%-d %b}" if bill["first_day"] == bill["last_day"]
+                            else f"{bill['first_day']:%-d %b} to {bill['last_day']:%-d %b}")
+                    st.markdown(f"**Check against the bill:** for {days} (whole UTC days), Google billed "
+                                f"**{pounds(bill['billed'])}** and the log prices the same calls at "
+                                f"**{pounds(bill['estimated'])}**.")
+                rate = (cv_parsing.run_rate(google_calls, tile["cost_per_call"], now_utc)
+                        if google_calls is not None else None)
+                if rate is not None:
+                    st.caption(f"**Run rate:** Google counted {rate['per_day']:,.0f} CV parsing calls a day since "
+                               f"{rate['since']:%a %d %b, %H:%M}; at {pence(tile['cost_per_call'])} a call that's "
+                               f"about **£{rate['per_month']:,.0f} a month**.")
+
+            st.subheader("Finish reasons")
+            st.dataframe(cv_parsing.finish_reasons(calls).style.format({"Share": "{:.1%}"}), hide_index=True,
+                         width="content")
+            st.caption("Anything but STOP means the parse came back cut off or blocked. STOP doesn't prove a parse "
+                       "worked: blank answers finish with STOP too.")
+
+            table = cv_parsing.cv_table(calls)
+            flagged = cv_parsing.needs_a_look(table)
+            st.subheader(f"CVs that need a look ({len(flagged):,})")
+            if flagged.empty:
+                st.info("Nothing to look at in this period.")
+            else:
+                cv_table(flagged, 420)
+            st.caption("Never parsed first, then the rest. **Blank answer:** the CV has content but Gemini answered "
+                       f"with under {cv_parsing.BLANK_ANSWER} tokens (a parsed CV gets hundreds), so nothing was "
+                       "filled in; possibly not a CV, or text it couldn't read. **Empty file:** the board sent a CV "
+                       "with no content (its SHA-256 is the hash of nothing); Google still charges for the "
+                       "instructions. **Sent N×:** the same CV was parsed more than once, seconds to hours apart, "
+                       "often straight after a blank answer; every send is charged.")
+
+            st.subheader(f"All CVs ({len(table):,})")
+            cv_table(table, 500)
+
+        st.caption(
+            "One row per Gemini call is written by the CV parsing API to `billing_data.cv_parsing_log` (since "
+            "4 Dec 2026, 17:05 UTC). **CV** is the start of the CV's SHA-256, so the same file always has the same "
+            "CV; nothing here identifies a person. **CV input tokens:** the fixed instructions plus the CV's text. "
+            "Thinking, answer tokens and cost add up every send. **Cost:** as on the Vertex AI tab, tokens × the "
+            "average price Google has billed us for the model; a model Google hasn't billed yet shows no cost "
+            "(\"None\"). Read live, refreshed every 15 minutes.")
 
 st.caption(f"Dataset `{settings.bq_project}.{DATASET}` · statuses as of {helpers.uk_time(last_run)} UK time")
