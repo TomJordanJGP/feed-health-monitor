@@ -139,14 +139,14 @@ def token_prices(billing: pd.DataFrame) -> dict[tuple[str, str, str], float]:
     return prices
 
 
-def _price(prices: dict, project_id: str, model: str, kind: str) -> float | None:
+def price(prices: dict, project_id: str, model: str, kind: str) -> float | None:
     return prices.get((project_id, model, kind), prices.get(("*", model, kind)))
 
 
 def priced(tokens: pd.DataFrame, prices: dict) -> pd.DataFrame:
     """Adds cost (£; NaN when Google has never billed that model)."""
     def cost(row) -> float:
-        p_in, p_out = (_price(prices, row["project_id"], row["Model"], kind) for kind in ("input", "output"))
+        p_in, p_out = (price(prices, row["project_id"], row["Model"], kind) for kind in ("input", "output"))
         if (p_in is None and row["input"]) or (p_out is None and row["output"]):
             return float("nan")
         return row["input"] * (p_in or 0) + row["output"] * (p_out or 0)
@@ -216,7 +216,7 @@ def model_table(calls: pd.DataFrame, tokens: pd.DataFrame, prices: dict) -> pd.D
     t["Failed"] = t["Calls"] - t["ok"]
     t["Cost per call (£)"] = t["cost"] / t["ok"].where(t["ok"] > 0)
     for kind in ("input", "output"):  # text: a dash where Google has no such price (embeddings have no output)
-        t[f"£ per 1M {kind}"] = [(f"£{p * 1e6:,.4f}" if (p := _price(prices, r.project_id, r.Model, kind)) is not None
+        t[f"£ per 1M {kind}"] = [(f"£{p * 1e6:,.4f}" if (p := price(prices, r.project_id, r.Model, kind)) is not None
                                   else DASH) for r in t.itertuples()]
     t = t.sort_values("cost", ascending=False, na_position="last")
     t[["Calls", "Failed", "input", "output"]] = t[["Calls", "Failed", "input", "output"]].astype("int64")
