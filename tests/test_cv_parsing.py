@@ -140,6 +140,21 @@ def test_tiles_count_cvs_not_calls(calls):
     assert cv.not_parsed_text({cv.BLANK: 0, cv.EMPTY_FILE: 0, cv.STOPPED: 0}) is None
 
 
+def test_repeat_split_tells_a_resend_after_a_good_parse_from_one_after_a_failure(calls):
+    # A was parsed, then sent again; B and C came back blank, then were sent again
+    assert cv.repeat_split(calls) == {"repeats": 3, "after_parse": 1, "after_failure": 2}
+    # the earlier send can fall before the period and still decides it
+    assert cv.repeat_split(cv.within(calls, pd.Timestamp("2026-12-05 10:01", tz="UTC"))) == \
+        {"repeats": 3, "after_parse": 1, "after_failure": 2}
+
+
+def test_repeats_text_states_the_split():
+    text = cv.repeats_text({"repeats": 20, "after_parse": 16, "after_failure": 4})
+    assert "16 came after a parse that worked" in text and "4 after one that failed" in text
+    assert "1 repeat send," in cv.repeats_text({"repeats": 1, "after_parse": 1, "after_failure": 0})
+    assert "No repeat sends in this period" in cv.repeats_text({"repeats": 0, "after_parse": 0, "after_failure": 0})
+
+
 def test_a_cv_parsed_in_the_end_is_parsed(calls):
     assert C not in cv.not_parsed_reasons(calls).index
 

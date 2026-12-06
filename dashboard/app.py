@@ -818,8 +818,7 @@ with tab_cv:
                        f"with under {cv_parsing.BLANK_ANSWER} tokens (a parsed CV gets hundreds), so nothing was "
                        "filled in; possibly not a CV, or text it couldn't read. **Empty file:** the board sent a CV "
                        "with no content (its SHA-256 is the hash of nothing); Google still charges for the "
-                       "instructions. **Sent N×:** the same CV was parsed more than once, seconds to hours apart, "
-                       "often straight after a blank answer; every send is charged.")
+                       "instructions. " + cv_parsing.repeats_text(cv_parsing.repeat_split(calls)))
 
             st.subheader(f"All CVs ({len(table):,})")
             cv_table(table, 500)

@@ -71,7 +71,8 @@ def prepare(log: pd.DataFrame, prices: dict) -> pd.DataFrame:
     - cost_input / cost_thinking / cost_answer / cost (£; NaN for a model Google has never billed).
       Thinking is billed at the output rate.
     - send (1 = the first time this CV was seen, across the whole log) and Send (new CV / repeat).
-    - the outcome flags empty_file, blank_answer, stopped and parsed."""
+    - the outcome flags empty_file, blank_answer, stopped and parsed.
+    - follows_parse: a repeat whose previous send of the same CV came back parsed (a resend, not a retry)."""
     out = log.sort_values(["response_date", "request_id"]).reset_index(drop=True)
     for column in ("response_date", "ingested_at"):
         out[column] = pd.to_datetime(out[column], utc=True)
@@ -89,6 +90,7 @@ def prepare(log: pd.DataFrame, prices: dict) -> pd.DataFrame:
     out["blank_answer"] = ~out["empty_file"] & (out["candidates_token_count"] < BLANK_ANSWER)
     out["stopped"] = out["finish_reason"] != "STOP"
     out["parsed"] = ~(out["empty_file"] | out["blank_answer"] | out["stopped"])
+    out["follows_parse"] = out.groupby("cv_id")["parsed"].shift(fill_value=False).astype(bool)
     return out
 
 
@@ -125,6 +127,25 @@ def not_parsed_text(counts: dict) -> str | None:
     words = {BLANK: "blank", EMPTY_FILE: "empty file", STOPPED: "stopped"}
     text = " · ".join(f"{n:,} {words[reason]}" for reason, n in counts.items() if n)
     return text or None
+
+
+def repeat_split(calls: pd.DataFrame) -> dict:
+    """Repeat sends, split by how the previous send of the same CV went. Most follow a parse that
+    worked (the same file sent again), so a repeat on its own doesn't mean the earlier send failed."""
+    repeats = calls[calls["send"] > 1]
+    after_parse = int(repeats["follows_parse"].sum())
+    return {"repeats": len(repeats), "after_parse": after_parse, "after_failure": len(repeats) - after_parse}
+
+
+def repeats_text(split: dict) -> str:
+    """The 'Sent N×' note under the CVs table, with this period's split."""
+    text = "**Sent N×:** the same CV sent more than once, seconds to hours apart; every send is charged. "
+    n = split["repeats"]
+    if not n:
+        return text + "No repeat sends in this period."
+    return (text + f"Of this period's {n:,} repeat send{'s' if n != 1 else ''}, {split['after_parse']:,} came "
+            f"after a parse that worked (the same file sent again, not a failure) and {split['after_failure']:,} "
+            "after one that failed.")
 
 
 def log_check(calls: pd.DataFrame, google_calls: pd.DataFrame, start: pd.Timestamp,
