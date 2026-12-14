@@ -260,12 +260,15 @@ with tab_employers:
     chosen = f1.multiselect("Feeds", feed_labels, placeholder="All feeds")
     search = f2.text_input("Employer", placeholder="Search by name")
     issues_only = f3.toggle("Issues only", value=True)
-    table = helpers.employers_table(employers, chosen, search, issues_only)
+    table = helpers.employers_table(employers, chosen, search, issues_only, clients)
     if table.empty and issues_only:
         st.success("No employer issues in the latest checks. Switch off **Issues only** to see every employer.")
     else:
-        show_table(table, height=min(38 * (len(table) + 1), 700))
-    st.caption("**On Jobiqo:** that employer's listings in that feed which are published on Jobiqo, next to how "
+        show_table(table, height=min(38 * (len(table) + 1), 700),
+                   column_config={"Name in feed": st.column_config.TextColumn(width="medium")})
+    st.caption("**Employer:** the client's name in the client registry (its Jobiqo ID decides). **Name in feed:** "
+               "what the feed calls it, when that differs, for example a council's old name. "
+               "**On Jobiqo:** that employer's listings in that feed which are published on Jobiqo, next to how "
                "many the feed lists (Jobs this check). **None** means there is nothing to compare yet (the "
                "feed has only one version so far), or the column doesn't apply to that feed. **Issues:** an "
                "employer no longer showing, jobs removed before their closing date, or jobs not reaching Jobiqo. "

@@ -212,16 +212,33 @@ def issue_mask(rows: pd.DataFrame) -> pd.Series:
             | rows["not_reaching"].fillna(0).gt(0)).astype(bool)
 
 
+def registry_names(employers: pd.DataFrame, clients: pd.DataFrame | None) -> pd.Series:
+    """Each employer row's client name in the registry, by Jobiqo ID (an org key's number); NA
+    where the registry has no such client, or no clients were read."""
+    if clients is None or clients.empty:
+        return pd.Series(pd.NA, index=employers.index, dtype="object")
+    by_id = dict(zip(_id_text(clients["jobiqo_org_id"]), clients["jobiqo_org_name"]))
+    return _employer_jobiqo_id(employers["org_key"]).map(by_id)
+
+
 def employers_table(employers: pd.DataFrame, feeds: list[str] | None = None, search: str = "",
-                    issues_only: bool = False) -> pd.DataFrame:
+                    issues_only: bool = False, clients: pd.DataFrame | None = None) -> pd.DataFrame:
+    """One row per employer per feed, named as the client registry names it; the feed's own name
+    (an old name, say, as Tribepad still uses for a merged council) shows beside it when it
+    differs. The search matches either name."""
     rows = employers[truthy(employers["show"])].copy()
+    rows["_name"] = registry_names(rows, clients).fillna(rows["org_name"])
+    feed_name = rows["org_name"].fillna("")
+    rows["_feed_name"] = feed_name.where(feed_name.str.strip().str.casefold()
+                                         != rows["_name"].fillna("").str.strip().str.casefold(), "")
     for col in ("jobs_prev", "jobs_now", "on_jobiqo", "expired", "removed_unexpected", "removed_no_close", "moved",
                 "not_reaching", "not_imported"):
         rows[col] = _int(rows[col])
     if feeds:
         rows = rows[rows["label"].isin(feeds)]
     if search:
-        rows = rows[rows["org_name"].str.contains(search, case=False, na=False, regex=False)]
+        rows = rows[(rows["_name"].fillna("") + " " + rows["_feed_name"]).str.contains(
+            search.strip(), case=False, regex=False)]
     rows["still_showing"] = truthy(rows["still_showing"])
     rows["_issue"] = issue_mask(rows)
     if issues_only:
@@ -234,7 +251,8 @@ def employers_table(employers: pd.DataFrame, feeds: list[str] | None = None, sea
         return "✅ Yes" if bool(r["still_showing"]) else f"❌ No (last seen {uk_time(r['last_seen_ts'])})"
 
     return pd.DataFrame({
-        "Employer": rows["org_name"],
+        "Employer": rows["_name"],
+        "Name in feed": rows["_feed_name"],
         "Feed": rows["label"],
         "Showing": rows.apply(showing, axis=1) if len(rows) else pd.Series(dtype="object"),
         "Jobs last check": rows["jobs_prev"],

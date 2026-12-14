@@ -276,6 +276,33 @@ def feed_employers_frame():
     ])
 
 
+def test_employers_are_named_as_the_registry_names_them():
+    employers = pd.DataFrame([
+        dict(org_key="jgp:1338", org_name="Borough Council of Wellingborough", label="JGP Tribepad", show=True,
+             still_showing=False, last_seen_ts=ts(2026, 12, 7, 17, 31), jobs_prev=None, jobs_now=0, on_jobiqo=None,
+             expired=None, removed_unexpected=None, removed_no_close=None, moved=None, not_reaching=None,
+             not_imported=None, this_check_ts=ts(2026, 12, 14, 12, 48), last_check_ts=None),
+        dict(org_key="jgp:1338", org_name="North Northamptonshire Council", label="JGP scrape", show=True,
+             still_showing=True, last_seen_ts=None, jobs_prev=23, jobs_now=23, on_jobiqo=23, expired=0,
+             removed_unexpected=0, removed_no_close=0, moved=0, not_reaching=0, not_imported=None,
+             this_check_ts=ts(2026, 12, 14, 12, 48), last_check_ts=ts(2026, 12, 14, 8, 18)),
+        dict(org_key="jgp:9999", org_name="Not A Client Yet", label="JGP scrape", show=True, still_showing=True,
+             last_seen_ts=None, jobs_prev=1, jobs_now=1, on_jobiqo=1, expired=0, removed_unexpected=0,
+             removed_no_close=0, moved=0, not_reaching=0, not_imported=None,
+             this_check_ts=ts(2026, 12, 14, 12, 48), last_check_ts=ts(2026, 12, 14, 8, 18)),
+    ])
+    clients = pd.DataFrame([dict(jobiqo_org_id=1338, jobiqo_org_name="North Northamptonshire Council")])
+    table = helpers.employers_table(employers, clients=clients)
+    assert list(zip(table["Employer"], table["Name in feed"], table["Feed"])) == [
+        ("North Northamptonshire Council", "Borough Council of Wellingborough", "JGP Tribepad"),   # still an issue
+        ("North Northamptonshire Council", "", "JGP scrape"),
+        ("Not A Client Yet", "", "JGP scrape")]                     # not in the registry: the feed's name
+    assert list(helpers.employers_table(employers, search="wellingborough", clients=clients)["Feed"]) == ["JGP Tribepad"]
+    assert len(helpers.employers_table(employers, search="north northamptonshire", clients=clients)) == 2
+    assert list(helpers.employers_table(employers)["Employer"])[0] == "Borough Council of Wellingborough"  # no registry
+    pa.Table.from_pandas(table)
+
+
 def test_feed_employers_not_in_registry():
     table = helpers.employers_not_in_registry(feed_employers_frame(), clients_frame())
     assert list(table["Employer"]) == ["Unknown Trust", "(no organisation)"]   # cs:4204 is client 4204
