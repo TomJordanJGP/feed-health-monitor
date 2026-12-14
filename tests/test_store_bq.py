@@ -55,14 +55,14 @@ def test_crash_before_marker_then_rerun_leaves_one_copy(env):
         store.write_run(client, settings, out, {}, crash_after_version_rows=True)
     assert count(client, settings, "version_jobs", source) == 2      # rows written...
     assert count(client, settings, "feed_versions", source) == 0     # ...but no marker
-    states, _, _, _ = store.read_state(client, settings)
+    states, _, _ = store.read_state(client, settings)
     assert source not in states or states[source].latest is None     # so readers don't see it
 
     store.write_run(client, settings, out, {})                       # the rerun
     assert count(client, settings, "version_jobs", source) == 2      # orphans replaced, not doubled
     assert count(client, settings, "employer_checks", source) == 1
     assert count(client, settings, "feed_versions", source) == 1
-    states, _, _, _ = store.read_state(client, settings)
+    states, _, _ = store.read_state(client, settings)
     latest = states[source].latest
     assert latest.version_id == vid and sorted(j.job_id for j in latest.jobs) == ["a1", "a2"]
     assert states[source].last_check.etag == '"e1"'
@@ -122,3 +122,71 @@ SELECT * FROM ({store.new_vacancies_select(lambda name: name)}) ORDER BY day, fe
         ("2026-10-01", "V3", 1), ("2026-10-02", "Scrape", 1), ("2026-10-03", "V3", 1),
         ("2026-10-04", "Made on Jobiqo", 1), ("2026-10-04", "Not in a monitored feed", 1),
         ("2026-10-07", "ATS", 1), ("2026-10-08", "ATS", 1), ("2026-11-10", "ATS", 1)]
+
+
+def test_registry_name_key_matches_the_registrys_rule():
+    """Client_IDs and names are keyed the client registry's way (registry/names.py there), so the
+    SQL version must agree with it."""
+    settings = load_settings(require_urls=False)
+    client = store.client_for(settings)
+    cases = {"Newark & Sherwood Homes": "newark and sherwood homes", "St Margaret’s  Care": "st margarets care",
+             "  1205 ": "1205", "000C7B": "000c7b", "Brent (Council) - HR": "brent council hr", "": ""}
+    selects = " UNION ALL ".join(f"SELECT {i} AS i, {store._name_key_sql(repr(raw))} AS k" for i, raw in enumerate(cases))
+    got = {r["i"]: r["k"] for r in client.query(selects).result()}
+    assert [got[i] for i in range(len(cases))] == list(cases.values())
+
+
+def test_clients_view_finds_each_clients_jobs():
+    """v_clients' query over temp tables (nothing is written): feed employers by Jobiqo ID (jgp and
+    cs keys alike), export organisations by link or, unlinked, by a name only one client has."""
+    settings = load_settings(require_urls=False)
+    client = store.client_for(settings)
+
+    def ts(value: str) -> str:
+        return f"TIMESTAMP '{value}+00'"
+
+    def client_row(jid, name, status):
+        return (f"STRUCT({jid} AS jobiqo_org_id, '{name}' AS jobiqo_org_name, '{status}' AS status, "
+                f"{ts('2026-12-10 00:00:00')} AS status_since, 'JGP ATS' AS output_feed, 'jobsgopublic' AS job_boards, "
+                f"'Ats client' AS capture_methods, '1{jid}' AS client_ids)")
+
+    def employer(org_key, name, label, jobs, on_jobiqo, show="TRUE"):
+        return (f"STRUCT('{org_key}' AS org_key, '{name}' AS org_name, '{label}' AS label, {jobs} AS jobs_now, "
+                f"{on_jobiqo} AS on_jobiqo, {show} AS show)")
+
+    def export_org(check, company, jobs, org_key=None):
+        key = f"'{org_key}'" if org_key else "CAST(NULL AS STRING)"
+        return f"STRUCT({ts(check)} AS check_ts, '{company}' AS company, {jobs} AS jobs, {key} AS org_key)"
+
+    clients = ", ".join([client_row(934, "Sefton Council", "active"), client_row(5201, "Cabinet Office", "active"),
+                         client_row(77, "Direct Posting Trust", "active"), client_row(88, "Lapsed Borough", "active"),
+                         client_row(99, "Old Trust", "dormant"), client_row(5, "Same Name School", "active"),
+                         client_row(6, "Same Name School", "active"), client_row(44, "Hidden Feed Only", "active")])
+    employers = ", ".join([employer("jgp:934", "Sefton Council", "ATS", 4, 3), employer("jgp:934", "Sefton MBC", "Scrape", 2, 2),
+                           employer("cs:5201", "Cabinet Office", "Civil Service", 5, 5),
+                           employer("jgp:88", "Lapsed Borough", "ATS", 0, 0),
+                           employer("jgp:44", "Hidden Feed Only", "Test", 9, 0, show="FALSE")])
+    exports = ", ".join([export_org("2026-12-14 10:00:00", "Sefton Council", 5, "jgp:934"),
+                         export_org("2026-12-14 10:00:00", "Direct Posting Trust", 2),
+                         export_org("2026-12-14 10:00:00", "Same Name School", 1),
+                         export_org("2026-12-14 09:00:00", "Old Trust", 7)])        # an earlier run: ignored
+    script = f"""
+CREATE TEMP TABLE master_client_list AS SELECT * FROM UNNEST([{clients}]);
+CREATE TEMP TABLE v_employers AS SELECT * FROM UNNEST([{employers}]);
+CREATE TEMP TABLE export_orgs AS SELECT * FROM UNNEST([{exports}]);
+CREATE TEMP TABLE employer_checks AS SELECT * FROM UNNEST([
+  STRUCT('jgp:88' AS org_key, {ts('2026-11-01 06:00:00')} AS build_ts, 3 AS jobs_now),
+  STRUCT('jgp:88' AS org_key, {ts('2026-12-01 06:00:00')} AS build_ts, 0 AS jobs_now)]);
+SELECT * FROM ({store.clients_select(lambda name: name, lambda name: name)}) ORDER BY jobiqo_org_id;
+"""
+    rows = {r["jobiqo_org_id"]: r for r in client.query(script).result()}
+    got = {k: (r["jobs_status"], r["feed_jobs"], r["jobiqo_jobs"], r["feeds"]) for k, r in rows.items()}
+    assert got == {
+        5: ("never_seen", 0, 0, None), 6: ("never_seen", 0, 0, None),     # a shared name matches neither
+        44: ("never_seen", 0, 0, None),                                     # only in a feed that isn't shown
+        77: ("jobiqo_only", 0, 2, None),                                    # unlinked export org, by name
+        88: ("last_seen", 0, 0, None), 99: ("never_seen", 0, 0, None),
+        934: ("in_feeds", 6, 5, "ATS, Scrape"), 5201: ("in_feeds", 5, 0, "Civil Service")}
+    assert rows[88]["last_in_feed_ts"].isoformat() == "2026-11-01T06:00:00+00:00"
+    assert rows[934]["feed_names"] == "Sefton Council / Sefton MBC"
+    assert rows[99]["status"] == "dormant" and rows[934]["capture_methods"] == "Ats client"

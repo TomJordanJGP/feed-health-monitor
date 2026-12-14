@@ -3,8 +3,8 @@
 Writes are load jobs only (never streaming inserts), because rows from a recent streaming
 insert can't be deleted, and the crash cleanup below deletes rows. Commit order:
   per new version: version_jobs + employer_checks, then feed_versions (the version marker)
-  per run:         jobiqo_gaps, employer_live, duplicates, export_orgs; on a HubSpot sync
-                   run, companies (replaced whole); then checks (the run marker, one load job)
+  per run:         jobiqo_gaps, employer_live, duplicates, export_orgs, export_listings;
+                   then checks (the run marker, one load job)
 Readers go through the markers: a version exists only once it is in feed_versions, and a
 run's gaps count only if the run's checks rows exist. Before a version is written, any rows
 left under its (deterministic) id by an interrupted run are deleted, so a rerun leaves one copy.
@@ -20,11 +20,10 @@ from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 from google.oauth2.service_account import Credentials
 
-from feed_health.companies import Employer
 from feed_health.config import Settings
 from feed_health.feeds import Job
 from feed_health.logic import Version
-from feed_health.pipeline import CHECK_FIELDS, HUBSPOT_SCOPE, NON_FEED_SCOPES, LastCheck, RunOutput, SourceState
+from feed_health.pipeline import CHECK_FIELDS, NON_FEED_SCOPES, LastCheck, RunOutput, SourceState
 
 SCOPES = ["https://www.googleapis.com/auth/bigquery"]
 
@@ -79,12 +78,6 @@ SCHEMAS: dict[str, list[bigquery.SchemaField]] = {
     "export_listings": _schema(
         ("entity_id", "str", "REQUIRED"), ("external_id", "str"), ("published_ts", "ts"),
         ("first_seen_ts", "ts", "REQUIRED")),
-    # HubSpot companies and how they match the feed employers: replaced whole on each daily sync.
-    "companies": _schema(
-        ("synced_ts", "ts", "REQUIRED"), ("hubspot_id", "str", "REQUIRED"), ("name", "str"), ("jobiqo_id", "str"),
-        ("ats_org_id", "str"), ("lifecycle_stage", "str"), ("match_status", "str"), ("matched_by", "str"),
-        ("matched_org_keys", "str", "REPEATED"), ("feed_name", "str"), ("export_org_ids", "str", "REPEATED"),
-        ("duplicate_on", "str"), ("duplicate_ids", "str", "REPEATED"), ("notes", "str")),
 }
 PARTITION_FIELD = {"version_jobs": "build_ts", "jobiqo_gaps": "check_ts", "employer_live": "check_ts",
                    "duplicates": "check_ts", "export_orgs": "check_ts"}
@@ -184,8 +177,90 @@ WHERE DATE(v.first.published_ts, 'Europe/London') >
 GROUP BY day, feed"""
 
 
+def _name_key_sql(expr: str) -> str:
+    """The client registry's name_key in SQL: lower case, apostrophes dropped, '&' read as
+    'and', other punctuation and extra spaces ignored (registry/names.py in the registry repo).
+    The registry also keys Client_IDs this way."""
+    return (f"TRIM(REGEXP_REPLACE(REPLACE(REGEXP_REPLACE(LOWER(NORMALIZE({expr}, NFKC)), r\"['’‘`´]\", ''), "
+            f"'&', ' and '), r'[^a-z0-9]+', ' '))")
+
+
+def _org_key_id_sql(expr: str) -> str:
+    """An org key's number ("jgp:934", "cs:5201"): the Jobiqo ID, as the registry stores it."""
+    return f"SAFE_CAST(SPLIT({expr}, ':')[SAFE_OFFSET(1)] AS INT64)"
+
+
+def clients_select(t: Callable[[str], str], registry: Callable[[str], str]) -> str:
+    """The v_clients query, over the tables `t` and `registry` name (the BigQuery test points
+    them at temp tables)."""
+    name_key, org_key_id = _name_key_sql, _org_key_id_sql
+    return f"""
+-- One row per client in the client registry (master_client_list):
+-- its status there, and where its jobs are now. A feed employer is the client whose Jobiqo ID
+-- is its org key's number (Civil Service uses the same numbering). Jobiqo's export numbers
+-- organisations its own way: an export organisation counts for a client through the feed
+-- employer it is linked to (export_orgs.org_key), or, when it is linked to none, by name.
+-- jobs_status: in_feeds (in a shown feed's latest version), jobiqo_only (on the board but in
+-- no feed: posted on Jobiqo directly), last_seen (in a feed since the monitor began, not now:
+-- see last_in_feed_ts), never_seen.
+WITH clients AS (
+  SELECT c.*, {name_key('c.jobiqo_org_name')} AS name_key
+  FROM `{registry('master_client_list')}` c
+),
+feed_now AS (
+  SELECT {org_key_id('org_key')} AS jobiqo_org_id,
+         SUM(jobs_now) AS feed_jobs, SUM(on_jobiqo) AS feed_jobs_on_jobiqo,
+         STRING_AGG(DISTINCT label, ', ' ORDER BY label) AS feeds,
+         STRING_AGG(DISTINCT org_name, ' / ' ORDER BY org_name) AS feed_names
+  FROM `{t('v_employers')}`
+  WHERE show AND jobs_now > 0
+  GROUP BY 1
+),
+export_now AS (
+  SELECT x.jobs, {org_key_id('x.org_key')} AS linked_id, {name_key('x.company')} AS name_key
+  FROM `{t('export_orgs')}` x
+  WHERE x.check_ts = (SELECT MAX(check_ts) FROM `{t('export_orgs')}`)
+),
+unique_names AS (
+  SELECT name_key, ANY_VALUE(jobiqo_org_id) AS jobiqo_org_id
+  FROM clients GROUP BY name_key HAVING COUNT(*) = 1
+),
+jobiqo_now AS (
+  SELECT jobiqo_org_id, SUM(jobs) AS jobiqo_jobs
+  FROM (
+    SELECT linked_id AS jobiqo_org_id, jobs FROM export_now WHERE linked_id IS NOT NULL
+    UNION ALL
+    SELECT u.jobiqo_org_id, x.jobs FROM export_now x JOIN unique_names u USING (name_key)
+    WHERE x.linked_id IS NULL
+  )
+  GROUP BY 1
+),
+history AS (
+  SELECT {org_key_id('org_key')} AS jobiqo_org_id, MAX(build_ts) AS last_in_feed_ts
+  FROM `{t('employer_checks')}`
+  WHERE jobs_now > 0
+  GROUP BY 1
+)
+SELECT
+  c.jobiqo_org_id, c.jobiqo_org_name, c.status, c.status_since, c.output_feed, c.job_boards,
+  c.capture_methods, c.client_ids,
+  f.feeds, f.feed_names, COALESCE(f.feed_jobs, 0) AS feed_jobs, f.feed_jobs_on_jobiqo,
+  COALESCE(j.jobiqo_jobs, 0) AS jobiqo_jobs, h.last_in_feed_ts,
+  CASE
+    WHEN COALESCE(f.feed_jobs, 0) > 0 THEN 'in_feeds'
+    WHEN COALESCE(j.jobiqo_jobs, 0) > 0 THEN 'jobiqo_only'
+    WHEN h.last_in_feed_ts IS NOT NULL THEN 'last_seen'
+    ELSE 'never_seen'
+  END AS jobs_status
+FROM clients c
+LEFT JOIN feed_now f USING (jobiqo_org_id)
+LEFT JOIN jobiqo_now j USING (jobiqo_org_id)
+LEFT JOIN history h USING (jobiqo_org_id)"""
+
+
 def view_sql(settings: Settings) -> dict[str, str]:
-    t = settings.table
+    t, registry = settings.table, settings.registry_table
+    name_key, org_key_id = _name_key_sql, _org_key_id_sql
     return {
         "v_feed_status": f"""
 CREATE OR REPLACE VIEW `{t('v_feed_status')}` AS
@@ -311,62 +386,62 @@ FROM `{t('duplicates')}` d
 JOIN run ON d.check_ts = run.ts
 LEFT JOIN cfg USING (source)""",
 
-        "v_companies": f"""
-CREATE OR REPLACE VIEW `{t('v_companies')}` AS
--- One row per HubSpot company (the latest daily sync): how it matched the feed employers, and
--- where its jobs are now. jobs_status: in_feeds (in a shown feed's latest version), jobiqo_only
--- (on the board but in no feed: posted on Jobiqo directly), last_seen (in a feed since the
--- monitor began, not now: see last_in_feed_ts), never_seen.
-WITH export_run AS (
-  SELECT MAX(check_ts) AS ts FROM `{t('export_orgs')}`
+        "v_clients": f"CREATE OR REPLACE VIEW `{t('v_clients')}` AS\n{clients_select(t, registry)}",
+
+        "v_feed_ids": f"""
+CREATE OR REPLACE VIEW `{t('v_feed_ids')}` AS
+-- ATS accounts (a job's old_account_id) in a shown feed's latest version that disagree with the
+-- client registry's mapping ({settings.registry_dataset}.master_client_mapping, Client_ID):
+-- problem = not_in_registry (no mapping row has it), pending (its row has no Jobiqo ID yet) or
+-- maps_elsewhere (the registry maps it to another Jobiqo ID than the feed's organisation).
+-- Only those are listed: an empty view means every account agrees.
+WITH run AS (
+  SELECT MAX(check_ts) AS ts FROM `{t('checks')}`
 ),
-feed_now AS (
-  SELECT c.hubspot_id, SUM(e.jobs_now) AS feed_jobs, SUM(e.on_jobiqo) AS feed_jobs_on_jobiqo
-  FROM `{t('companies')}` c
-  CROSS JOIN UNNEST(c.matched_org_keys) AS k
-  JOIN `{t('v_employers')}` e ON e.org_key = k
-  WHERE e.show
-  GROUP BY 1
+cfg AS (
+  SELECT c.scope AS source, c.label FROM `{t('checks')}` c, run WHERE c.check_ts = run.ts AND c.show
 ),
-jobiqo_now AS (
-  SELECT c.hubspot_id, SUM(x.jobs) AS jobiqo_jobs, SUM(x.site_jobs) AS jobiqo_site_jobs
-  FROM `{t('companies')}` c
-  CROSS JOIN UNNEST(c.export_org_ids) AS k
-  JOIN `{t('export_orgs')}` x ON x.export_org_id = k
-  JOIN export_run ON x.check_ts = export_run.ts
-  GROUP BY 1
+latest AS (
+  SELECT source, version_id, build_ts FROM `{t('feed_versions')}`
+  WHERE TRUE
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY source ORDER BY build_ts DESC, first_seen_ts DESC) = 1
 ),
-history AS (
-  SELECT c.hubspot_id, MAX(IF(h.jobs_now > 0, h.build_ts, NULL)) AS last_in_feed_ts
-  FROM `{t('companies')}` c
-  CROSS JOIN UNNEST(c.matched_org_keys) AS k
-  JOIN `{t('employer_checks')}` h ON h.org_key = k
+feed AS (
+  SELECT vj.source, cfg.label, vj.ats_org_id, vj.org_key, ANY_VALUE(vj.org_name) AS org_name, COUNT(*) AS jobs
+  FROM `{t('version_jobs')}` vj
+  JOIN latest l ON l.source = vj.source AND l.version_id = vj.version_id AND l.build_ts = vj.build_ts
+  JOIN cfg ON cfg.source = vj.source
+  WHERE COALESCE(vj.ats_org_id, '') != '' AND vj.org_key != 'none:'
+  GROUP BY 1, 2, 3, 4
+),
+mapping AS (
+  SELECT {name_key('client_id')} AS client_key, ANY_VALUE(jobiqo_org_id) AS jobiqo_org_id,
+         ANY_VALUE(jobiqo_org_name) AS jobiqo_org_name, ANY_VALUE(capture_method) AS capture_method
+  FROM `{registry('master_client_mapping')}`
+  WHERE status != 'retired' AND COALESCE(client_id, '') != ''
   GROUP BY 1
 )
 SELECT
-  c.*,
-  COALESCE(f.feed_jobs, 0) AS feed_jobs, f.feed_jobs_on_jobiqo,
-  COALESCE(j.jobiqo_jobs, 0) AS jobiqo_jobs, j.jobiqo_site_jobs, h.last_in_feed_ts,
+  f.label, f.source, f.ats_org_id, f.org_key, f.org_name, f.jobs,
+  m.jobiqo_org_id AS registry_jobiqo_org_id, m.jobiqo_org_name AS registry_jobiqo_org_name, m.capture_method,
   CASE
-    WHEN COALESCE(f.feed_jobs, 0) > 0 THEN 'in_feeds'
-    WHEN COALESCE(j.jobiqo_jobs, 0) > 0 THEN 'jobiqo_only'
-    WHEN h.last_in_feed_ts IS NOT NULL THEN 'last_seen'
-    ELSE 'never_seen'
-  END AS jobs_status
-FROM `{t('companies')}` c
-LEFT JOIN feed_now f USING (hubspot_id)
-LEFT JOIN jobiqo_now j USING (hubspot_id)
-LEFT JOIN history h USING (hubspot_id)""",
+    WHEN m.client_key IS NULL THEN 'not_in_registry'
+    WHEN m.jobiqo_org_id IS NULL THEN 'pending'
+    ELSE 'maps_elsewhere'
+  END AS problem
+FROM feed f
+LEFT JOIN mapping m ON m.client_key = {name_key('f.ats_org_id')}
+WHERE m.client_key IS NULL OR m.jobiqo_org_id IS NULL OR m.jobiqo_org_id != {org_key_id('f.org_key')}""",
     }
 
 
 # --------------------------------------------------------------------------- reads
 
 def read_state(client: bigquery.Client, settings: Settings
-               ) -> tuple[dict[str, SourceState], int | None, dict | None, frozenset[str]]:
+               ) -> tuple[dict[str, SourceState], int | None, frozenset[str]]:
     """Everything the next run needs: each source's latest two committed versions (with jobs)
-    and its last check row; the previous Jobiqo export job count; the last HubSpot status row;
-    the Jobiqo listings already stored."""
+    and its last check row; the previous Jobiqo export job count; the Jobiqo listings already
+    stored."""
     t = settings.table
     with ThreadPoolExecutor(max_workers=3) as pool:  # independent reads: run them side by side
         listings_future = pool.submit(lambda: frozenset(
@@ -406,34 +481,7 @@ def read_state(client: bigquery.Client, settings: Settings
         states[source] = SourceState(latest=latest, latest_hash=rows[0]["content_hash"] if rows else None,
                                      previous=previous, last_check=_last_check(last_checks.get(source)))
     export = last_checks.get("jobiqo_export")
-    hubspot = last_checks.get(HUBSPOT_SCOPE)
-    return (states, (export["jobs"] if export else None), (dict(hubspot.items()) if hubspot else None),
-            listings_future.result())
-
-
-def read_employers(client: bigquery.Client, settings: Settings) -> dict[str, Employer]:
-    """Every employer seen in a feed since the monitor began: its names (from the employer
-    checks, which hold Civil Service's names too) and its ATS IDs (from the stored jobs)."""
-    t = settings.table
-    rows = client.query_and_wait(f"""
-        WITH named AS (
-          SELECT org_key, ARRAY_AGG(org_name ORDER BY build_ts DESC LIMIT 1)[OFFSET(0)] AS name,
-                 ARRAY_AGG(DISTINCT org_name) AS names
-          FROM `{t('employer_checks')}`
-          WHERE org_key != 'none:' AND COALESCE(org_name, '') != ''
-          GROUP BY org_key
-        ),
-        with_ats AS (
-          SELECT org_key, ARRAY_AGG(DISTINCT ats_org_id) AS ats_ids
-          FROM `{t('version_jobs')}`
-          WHERE org_key != 'none:' AND COALESCE(ats_org_id, '') != ''
-          GROUP BY org_key
-        )
-        SELECT org_key, named.name, named.names, with_ats.ats_ids
-        FROM named FULL OUTER JOIN with_ats USING (org_key)
-    """)
-    return {r["org_key"]: Employer(r["org_key"], r["name"] or "", frozenset(r["names"] or ()),
-                                   frozenset(r["ats_ids"] or ())) for r in rows}
+    return states, (export["jobs"] if export else None), listings_future.result()
 
 
 def _version(meta, jobs_by_version) -> Version:
@@ -528,6 +576,4 @@ def write_run(client: bigquery.Client, settings: Settings, out: RunOutput,
         "export_listings": out.listings,
     }
     _wait(*[_load(client, settings, name, rows) for name, rows in per_run.items() if rows])
-    if out.companies:
-        _wait(_load(client, settings, "companies", out.companies, write_disposition="WRITE_TRUNCATE"))
     _wait(_load(client, settings, "checks", out.checks))

@@ -5,7 +5,7 @@ import pytest
 from feed_health import pipeline
 from feed_health.config import load_settings
 from feed_health.feeds import ExportOrg, FetchResult, JobiqoExport, Listing, parse_feed
-from feed_health.pipeline import (ALL_SCOPE, EXPORT_SCOPE, HUBSPOT_SCOPE, ExportObservation, LastCheck, Observation,
+from feed_health.pipeline import (ALL_SCOPE, EXPORT_SCOPE, ExportObservation, LastCheck, Observation,
                                   SourceState)
 from tests.conftest import feed_xml, jgp_job
 
@@ -190,28 +190,6 @@ def test_no_export_orgs_from_an_untrusted_export(settings):
     out = pipeline.compute_run(RUN, settings, {ATS: st}, [Observation(ATS, settings.feed(ATS), FetchResult(304, None, None, None, None, None))],
                                export_obs, prev_export_jobs=7800)
     assert out.export_orgs == []
-
-
-def test_hubspot_sync_is_due_once_a_day_after_six_utc():
-    def at(hour, days_ago=0):
-        return datetime(2026, 10, 30, hour, tzinfo=UTC) - timedelta(days=days_ago)
-    assert pipeline.hubspot_due(at(7), None)                       # never synced
-    assert pipeline.hubspot_due(at(7), at(5))                      # last sync before today's 06:00
-    assert not pipeline.hubspot_due(at(9), at(7))                  # already synced today
-    assert not pipeline.hubspot_due(at(5), at(7, days_ago=1))      # before 06:00, yesterday's sync still counts
-    assert pipeline.hubspot_due(at(5), at(5, days_ago=1))          # ...unless yesterday's was missed
-
-
-def test_hubspot_row_keeps_the_last_good_sync_while_later_ones_fail():
-    synced = pipeline.hubspot_row(RUN, None, synced=8972, note="synced this run")
-    assert (synced["scope"], synced["build_ts"], synced["employers"], synced["error"], synced["age_hours"]) == \
-        (HUBSPOT_SCOPE, RUN, 8972, None, 0)
-    assert (synced["orange_hours"], synced["red_hours"]) == (30.0, 54.0)
-    failed = pipeline.hubspot_row(RUN + timedelta(hours=3), synced, error="HubSpot HTTP 401 (INVALID_AUTHENTICATION)")
-    assert (failed["build_ts"], failed["employers"], failed["age_hours"]) == (RUN, 8972, 3.0)
-    quiet = pipeline.hubspot_row(RUN + timedelta(hours=4), failed)     # a run that didn't try
-    assert (quiet["error"], quiet["note"], quiet["age_hours"]) == (failed["error"], None, 4.0)
-    assert pipeline.hubspot_row(RUN, None)["build_ts"] is None          # never synced: no age, no colour
 
 
 def test_new_listings_are_stored_once():
