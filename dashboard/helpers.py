@@ -284,48 +284,44 @@ def live_twice(dups: pd.DataFrame) -> int | None:
     return int((dups.groupby("group_id")["live"].apply(lambda s: truthy(s).sum()) >= 2).sum())
 
 
-# --------------------------------------------------------------------------- companies
+# --------------------------------------------------------------------------- clients
 
-STAGE_LABELS = {"customer": "Customer", "opportunity": "Opportunity", "lead": "Lead",
-                "salesqualifiedlead": "Sales qualified lead", "marketingqualifiedlead": "Marketing qualified lead",
-                "subscriber": "Subscriber", "evangelist": "Evangelist", "other": "Other"}
-NO_STAGE = "Not set"
-MATCH_LABELS = {"agree": "✅ Keys agree", "conflict": "⚠️ Keys disagree", "name_only": "🔤 Name only",
-                "no_match": "— Not in a feed"}
+# The client registry's statuses (set by people there), in the order the filter lists them.
+CLIENT_STATUS_LABELS = {"active": "Active", "new": "New", "dormant": "Dormant", "dissolved_posting": "Dissolved, still posting",
+                        "merged": "Merged", "dissolved": "Dissolved"}
 JOBS_LABELS = {"in_feeds": "In a feed", "jobiqo_only": "Only on Jobiqo", "last_seen": "Not now",
                "never_seen": "None seen"}
-# Clean-up reasons, most urgent first; a company can have several.
-CLEANUP_ORDER = ("Keys disagree", "Duplicate", "Add Jobiqo ID", "Check Jobiqo ID", "Customer with no jobs")
+HAS_JOBS = ("in_feeds", "jobiqo_only")
+# Statuses that say a client isn't posting any more: jobs from one mean the status is out of date.
+NOT_POSTING = ("dormant", "merged", "dissolved")
+NOT_ACTIVE_WITH_JOBS = "Not active, has jobs"
+ACTIVE_NO_JOBS = "Active, no jobs"
+CHECK_ORDER = (NOT_ACTIVE_WITH_JOBS, ACTIVE_NO_JOBS)
+FEED_ID_PROBLEMS = {"not_in_registry": "Not in the registry", "pending": "Pending in the registry (no Jobiqo ID)",
+                    "maps_elsewhere": "Registry maps it to another client"}
 
 
-def stage_label(stage) -> str:
-    return STAGE_LABELS.get(stage, stage) if isinstance(stage, str) and stage else NO_STAGE
+def client_status_label(status) -> str:
+    return CLIENT_STATUS_LABELS.get(status, status) if isinstance(status, str) and status else DASH
 
 
-def stage_options(companies: pd.DataFrame) -> list[str]:
-    """The stages present, in HubSpot's order (customer first), custom ones next, "Not set" last."""
-    order = list(STAGE_LABELS.values())
-    present = set(companies["lifecycle_stage"].map(stage_label)) if not companies.empty else set()
-    return sorted(present, key=lambda s: (s == NO_STAGE, order.index(s) if s in order else len(order), s))
+def client_status_options(clients: pd.DataFrame) -> list[str]:
+    """The statuses present, in the registry's order; any status this code doesn't know comes last."""
+    order = list(CLIENT_STATUS_LABELS.values())
+    present = set(clients["status"].map(client_status_label)) if not clients.empty else set()
+    return sorted(present, key=lambda s: (order.index(s) if s in order else len(order), s))
 
 
-def _keys(value) -> list[str]:
-    """A BigQuery REPEATED column arrives as a numpy array (or None); a list of strings either way."""
-    return [] if value is None or (not hasattr(value, "__len__")) else [str(v) for v in value]
-
-
-def cleanup_reasons(row) -> list[str]:
-    """What needs doing in HubSpot for this company, in CLEANUP_ORDER."""
-    reasons = []
-    if row["match_status"] == "conflict":
-        reasons.append("Keys disagree")
-    if isinstance(row["duplicate_on"], str) and row["duplicate_on"]:
-        reasons.append("Duplicate")
-    if row["match_status"] == "name_only":
-        reasons.append("Check Jobiqo ID" if isinstance(row["jobiqo_id"], str) and row["jobiqo_id"] else "Add Jobiqo ID")
-    if row["lifecycle_stage"] == "customer" and row["jobs_status"] in ("last_seen", "never_seen"):
-        reasons.append("Customer with no jobs")
-    return reasons
+def client_check(row) -> str:
+    """Whether a client's jobs contradict its registry status: an active client with nothing in a
+    feed or on Jobiqo (is a feed or the mapping broken?), or a client marked as no longer posting
+    that has jobs (is the status out of date?). "" when they agree."""
+    has_jobs = row["jobs_status"] in HAS_JOBS
+    if row["status"] == "active" and not has_jobs:
+        return ACTIVE_NO_JOBS
+    if row["status"] in NOT_POSTING and has_jobs:
+        return NOT_ACTIVE_WITH_JOBS
+    return ""
 
 
 def _jobs_text(row) -> str:
@@ -334,68 +330,72 @@ def _jobs_text(row) -> str:
     return JOBS_LABELS.get(row["jobs_status"], DASH)
 
 
-def companies_table(companies: pd.DataFrame, stages: list[str] | None = None, matches: list[str] | None = None,
-                    jobs: list[str] | None = None, search: str = "", cleanup_only: bool = False) -> pd.DataFrame:
-    """One row per HubSpot company; filters take the display labels. Clean-up items come first
-    (keys disagreeing, duplicates, missing or unknown Jobiqo IDs, customers with no jobs), then
-    the rest, each by most jobs."""
-    columns = ["Company", "Stage", "To do", "Match", "Jobs", "Feed jobs", "On Jobiqo", "Jobiqo ID", "ATS ID",
-               "Feed employer", "Same key as", "Notes", "HubSpot ID"]
-    if companies.empty:
+def _id_text(series: pd.Series) -> pd.Series:
+    return series.map(lambda v: "" if v is None or pd.isna(v) else str(int(v)))
+
+
+def clients_table(clients: pd.DataFrame, statuses: list[str] | None = None, jobs: list[str] | None = None,
+                  search: str = "", check_only: bool = False) -> pd.DataFrame:
+    """One row per registry client; filters take the display labels. Clients to check come first:
+    not active but with jobs, then active with no jobs, the one most recently in a feed first
+    (most likely a new break); then the rest, most jobs first."""
+    columns = ["Client", "Jobiqo ID", "Status", "Status since", "To check", "Jobs", "Feed jobs", "On Jobiqo",
+               "Feeds", "Name in feeds", "Output feed", "Capture methods", "Client IDs"]
+    if clients.empty:
         return pd.DataFrame(columns=columns)
-    rows = companies.copy()
-    rows["_stage"] = rows["lifecycle_stage"].map(stage_label)
-    rows["_match"] = rows["match_status"].map(MATCH_LABELS).fillna(DASH)
+    rows = clients.copy()
+    rows["_status"] = rows["status"].map(client_status_label)
     rows["_jobs"] = rows["jobs_status"].map(JOBS_LABELS).fillna(DASH)
-    rows["_reasons"] = rows.apply(cleanup_reasons, axis=1)
-    if stages:
-        rows = rows[rows["_stage"].isin(stages)]
-    if matches:
-        rows = rows[rows["_match"].isin(matches)]
+    rows["_check"] = rows.apply(client_check, axis=1)
+    rows["_id"] = _id_text(rows["jobiqo_org_id"])
+    if statuses:
+        rows = rows[rows["_status"].isin(statuses)]
     if jobs:
         rows = rows[rows["_jobs"].isin(jobs)]
     if search:
         needle = search.strip().casefold()
-        haystack = (rows["name"].fillna("") + " " + rows["feed_name"].fillna("") + " " + rows["hubspot_id"].fillna("")
-                    + " " + rows["jobiqo_id"].fillna("") + " " + rows["ats_org_id"].fillna(""))
+        haystack = (rows["jobiqo_org_name"].fillna("") + " " + rows["_id"] + " " + rows["feed_names"].fillna("")
+                    + " " + rows["client_ids"].fillna(""))
         rows = rows[haystack.str.casefold().str.contains(needle, regex=False)]
-    if cleanup_only:
-        rows = rows[rows["_reasons"].map(bool)]
-    rank = {reason: i for i, reason in enumerate(CLEANUP_ORDER)}
-    rows["_rank"] = rows["_reasons"].map(lambda r: min((rank[x] for x in r), default=len(rank)))
+    if check_only:
+        rows = rows[rows["_check"] != ""]
+    rank = {check: i for i, check in enumerate(CHECK_ORDER)}
+    rows["_rank"] = rows["_check"].map(lambda c: rank.get(c, len(rank)))
     rows["_feed"] = _int(rows["feed_jobs"])
     rows["_jobiqo"] = _int(rows["jobiqo_jobs"])
-    rows = rows.sort_values(["_rank", "_feed", "_jobiqo", "name"], ascending=[True, False, False, True],
-                            na_position="last")
-
-    def same_key(r) -> str:
-        others = _keys(r["duplicate_ids"])
-        return f"{r['duplicate_on']}: {', '.join(others)}" if others else ""
-
+    rows["_last"] = pd.to_datetime(rows["last_in_feed_ts"], utc=True)
+    rows = rows.sort_values(["_rank", "_feed", "_jobiqo", "_last", "jobiqo_org_name"],
+                            ascending=[True, False, False, False, True], na_position="last")
+    feed_names = rows["feed_names"].fillna("")
     return pd.DataFrame({
-        "Company": rows["name"].fillna("(no name)"),
-        "Stage": rows["_stage"],
-        "To do": rows["_reasons"].map("; ".join),
-        "Match": rows["_match"],
+        "Client": rows["jobiqo_org_name"],
+        "Jobiqo ID": rows["_id"],
+        "Status": rows["_status"],
+        "Status since": rows["status_since"].map(lambda t: uk_time(t).split(",")[0]),
+        "To check": rows["_check"],
         "Jobs": rows.apply(_jobs_text, axis=1) if len(rows) else pd.Series(dtype="object"),
         "Feed jobs": rows["_feed"],
         "On Jobiqo": rows["_jobiqo"],
-        "Jobiqo ID": rows["jobiqo_id"].fillna(""),
-        "ATS ID": rows["ats_org_id"].fillna(""),
-        "Feed employer": rows["feed_name"].fillna(""),
-        "Same key as": rows.apply(same_key, axis=1) if len(rows) else pd.Series(dtype="object"),
-        "Notes": rows["notes"].fillna(""),
-        "HubSpot ID": rows["hubspot_id"],
-    }, columns=columns)
+        "Feeds": rows["feeds"].fillna(""),
+        "Name in feeds": feed_names.where(feed_names != rows["jobiqo_org_name"], ""),
+        "Output feed": rows["output_feed"].fillna(""),
+        "Capture methods": rows["capture_methods"].fillna(""),
+        "Client IDs": rows["client_ids"].fillna(""),
+    }, columns=columns).reset_index(drop=True)
 
 
-def employers_not_in_hubspot(employers: pd.DataFrame, companies: pd.DataFrame, search: str = "") -> pd.DataFrame:
-    """Employers with jobs in a shown feed now that no HubSpot company matched by Jobiqo ID, ATS ID
-    or name: one row per employer, its feeds combined, most jobs first."""
+def _employer_jobiqo_id(org_key: pd.Series) -> pd.Series:
+    """An org key's number ("jgp:934" -> "934"); "" for a job with no organisation ("none:")."""
+    return org_key.fillna("").str.partition(":")[2]
+
+
+def employers_not_in_registry(employers: pd.DataFrame, clients: pd.DataFrame, search: str = "") -> pd.DataFrame:
+    """Employers with jobs in a shown feed now whose Jobiqo ID is no registry client's (jobs with no
+    organisation at all included): one row per employer, its feeds combined, most jobs first."""
     columns = ["Employer", "Jobiqo ID", "Feeds", "Jobs now", "On Jobiqo"]
-    matched = {k for keys in companies.get("matched_org_keys", pd.Series(dtype="object")) for k in _keys(keys)}
-    rows = employers[truthy(employers["show"]) & _int(employers["jobs_now"]).fillna(0).gt(0)
-                     & ~employers["org_key"].isin(matched)]
+    known = set(_id_text(clients["jobiqo_org_id"])) if not clients.empty else set()
+    ids = _employer_jobiqo_id(employers["org_key"])
+    rows = employers[truthy(employers["show"]) & _int(employers["jobs_now"]).fillna(0).gt(0) & ~ids.isin(known)]
     if search:
         rows = rows[rows["org_name"].str.contains(search.strip(), case=False, na=False, regex=False)]
     if rows.empty:
@@ -404,25 +404,45 @@ def employers_not_in_hubspot(employers: pd.DataFrame, companies: pd.DataFrame, s
         "org_key", sort=False).agg(org_name=("org_name", "first"), feeds=("label", lambda s: ", ".join(sorted(set(s)))),
                                    jobs_now=("jobs_now", "sum"), on_jobiqo=("on_jobiqo", lambda s: s.sum(min_count=1)))
     grouped = grouped.reset_index().sort_values(["jobs_now", "org_name"], ascending=[False, True])
+    jobiqo_id = _employer_jobiqo_id(grouped["org_key"])
     return pd.DataFrame({
-        "Employer": grouped["org_name"],
-        "Jobiqo ID": grouped["org_key"].str.partition(":")[2],
+        "Employer": grouped["org_name"].where(jobiqo_id != "", "(no organisation)"),
+        "Jobiqo ID": jobiqo_id.replace("", DASH),
         "Feeds": grouped["feeds"],
         "Jobs now": _int(grouped["jobs_now"]),
         "On Jobiqo": _int(grouped["on_jobiqo"]),
     }, columns=columns).reset_index(drop=True)
 
 
-def companies_totals(companies: pd.DataFrame, employers: pd.DataFrame) -> dict:
-    """The pull-out numbers for the Companies tab."""
-    if companies.empty:
-        return {"companies": 0, "customers": 0, "customers_no_jobs": 0, "cleanup": 0, "employers_not_in_hubspot": 0}
-    reasons = companies.apply(cleanup_reasons, axis=1)
-    customers = companies["lifecycle_stage"].eq("customer")
+def feed_ids_table(feed_ids: pd.DataFrame, search: str = "") -> pd.DataFrame:
+    """Feed ATS accounts the registry doesn't know, has pending, or maps to another client."""
+    columns = ["Feed", "ATS account", "Employer in the feed", "Jobs", "Problem", "Registry says"]
+    rows = feed_ids
+    if search and not rows.empty:
+        haystack = rows["org_name"].fillna("") + " " + rows["ats_org_id"].fillna("") + " " + \
+            rows["registry_jobiqo_org_name"].fillna("")
+        rows = rows[haystack.str.casefold().str.contains(search.strip().casefold(), regex=False)]
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+    rows = rows.sort_values(["problem", "jobs"], ascending=[True, False])
+    said = rows["registry_jobiqo_org_name"].fillna("") + " (" + _id_text(rows["registry_jobiqo_org_id"]) + ")"
+    return pd.DataFrame({
+        "Feed": rows["label"],
+        "ATS account": rows["ats_org_id"],
+        "Employer in the feed": rows["org_name"].fillna("") + " (" + _employer_jobiqo_id(rows["org_key"]) + ")",
+        "Jobs": _int(rows["jobs"]),
+        "Problem": rows["problem"].map(FEED_ID_PROBLEMS).fillna(rows["problem"]),
+        "Registry says": said.where(rows["registry_jobiqo_org_id"].notna(), ""),
+    }, columns=columns).reset_index(drop=True)
+
+
+def clients_totals(clients: pd.DataFrame, employers: pd.DataFrame, feed_ids: pd.DataFrame) -> dict:
+    """The pull-out numbers for the Clients tab."""
+    checks = clients.apply(client_check, axis=1) if not clients.empty else pd.Series(dtype="object")
     return {
-        "companies": len(companies),
-        "customers": int(customers.sum()),
-        "customers_no_jobs": int(reasons.map(lambda r: "Customer with no jobs" in r).sum()),
-        "cleanup": int(reasons.map(lambda r: any(x != "Customer with no jobs" for x in r)).sum()),
-        "employers_not_in_hubspot": len(employers_not_in_hubspot(employers, companies)),
+        "active": int(clients["status"].eq("active").sum()) if not clients.empty else 0,
+        "active_no_jobs": int(checks.eq(ACTIVE_NO_JOBS).sum()),
+        "not_active_with_jobs": int(checks.eq(NOT_ACTIVE_WITH_JOBS).sum()),
+        "employers_not_in_registry": len(employers_not_in_registry(employers, clients)),
+        "feed_ids": len(feed_ids),
     }

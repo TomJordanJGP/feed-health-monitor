@@ -149,7 +149,7 @@ st.caption("Is each feed being rebuilt, and are any employers' jobs disappearing
 
 with st.spinner("Loading the latest checks…"):
     status, summary, employers = view("v_feed_status"), view("v_summary"), view("v_employers")
-    duplicates, companies = view("v_duplicates"), view("v_companies")
+    duplicates, clients, feed_ids = view("v_duplicates"), view("v_clients"), view("v_feed_ids")
     new_vacancies = view("v_new_vacancies")
 
 if status.empty:
@@ -172,8 +172,8 @@ if monitor != "green":
         f"The monitor hasn't recorded a check for {helpers.age_label(minutes / 60)}. The figures below may be "
         "out of date: check the collector's GitHub Action (TomJordanJGP/feed-health-monitor).")
 
-(tab_status, tab_summary, tab_new, tab_employers, tab_dups, tab_companies, tab_api, tab_vertex,
- tab_cv) = st.tabs(["Feed status", "Summary", "New vacancies", "Employers", "Duplicates", "Companies", "API usage",
+(tab_status, tab_summary, tab_new, tab_employers, tab_dups, tab_clients, tab_api, tab_vertex,
+ tab_cv) = st.tabs(["Feed status", "Summary", "New vacancies", "Employers", "Duplicates", "Clients", "API usage",
                     "Vertex AI", "CV parsing"])
 
 
@@ -293,57 +293,58 @@ with tab_dups:
     st.caption("The same vacancy under different IDs in two feeds, matched on the same advert URL or the same "
                "employer and reference. Jobiqo imports each copy, so every live copy is a separate advert.")
 
-# --------------------------------------------------------------------------- companies
+# --------------------------------------------------------------------------- clients
 
-with tab_companies:
-    hubspot = status[status["scope"] == "hubspot"]
-    synced = hubspot["build_ts"].iloc[0] if not hubspot.empty else None
-    if synced is None or pd.isna(synced):
-        st.info("HubSpot companies haven't been synced yet: the first collector run after 06:00 UTC does it.")
-    elif isinstance(hubspot["error"].iloc[0], str) and hubspot["error"].iloc[0]:
-        st.warning(f"The latest HubSpot sync failed ({hubspot['error'].iloc[0]}). These are the companies as of "
-                   f"{helpers.uk_time(synced)}.")
-    elif hubspot["status"].iloc[0] in ("orange", "red"):
-        st.warning(f"HubSpot companies were last synced {helpers.uk_time(synced)}, over a day ago.")
-
-    if not companies.empty:
-        totals = helpers.companies_totals(companies, employers)
+with tab_clients:
+    if clients.empty:
+        st.info("No clients to show: the client registry couldn't be read, or it is empty.")
+    else:
+        totals = helpers.clients_totals(clients, employers, feed_ids)
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("HubSpot companies", number(totals["companies"]), f"synced {helpers.uk_time(synced)}",
-                  delta_color="off", delta_arrow="off")
-        k2.metric("Customers with no jobs", number(totals["customers_no_jobs"]),
-                  f"of {totals['customers']:,} customers", delta_color="off", delta_arrow="off")
-        k3.metric("To clean up in HubSpot", number(totals["cleanup"]))
-        k4.metric("Feed employers not in HubSpot", number(totals["employers_not_in_hubspot"]))
+        k1.metric("Active clients with no jobs", number(totals["active_no_jobs"]),
+                  f"of {totals['active']:,} active clients", delta_color="off", delta_arrow="off")
+        k2.metric("Not active, but has jobs", number(totals["not_active_with_jobs"]))
+        k3.metric("Feed employers not in the registry", number(totals["employers_not_in_registry"]))
+        k4.metric("Feed IDs not matching the registry", number(totals["feed_ids"]))
 
-        c1, c2, c3, c4, c5 = st.columns([2, 2, 2, 3, 1.4])
-        stages = c1.multiselect("Stage", helpers.stage_options(companies), placeholder="All stages")
-        matches = c2.multiselect("Match", list(helpers.MATCH_LABELS.values()), placeholder="Any match")
-        jobs = c3.multiselect("Jobs", list(helpers.JOBS_LABELS.values()), placeholder="Any jobs")
-        company_search = c4.text_input("Company", placeholder="Name, HubSpot ID, Jobiqo ID or ATS ID")
-        cleanup_only = c5.toggle("To do only", value=True)
-        table = helpers.companies_table(companies, stages, matches, jobs, company_search, cleanup_only)
+        c1, c2, c3, c4 = st.columns([2, 2, 3, 1.4])
+        statuses = c1.multiselect("Status", helpers.client_status_options(clients), placeholder="Any status")
+        jobs = c2.multiselect("Jobs", list(helpers.JOBS_LABELS.values()), placeholder="Any jobs")
+        client_search = c3.text_input("Client", placeholder="Name, Jobiqo ID or a client ID (ATS account, CS code)")
+        check_only = c4.toggle("To check only", value=True)
+        table = helpers.clients_table(clients, statuses, jobs, client_search, check_only)
         if table.empty:
-            st.success("Nothing to do with these filters." if cleanup_only else "No company matches these filters.")
+            st.success("Nothing to check with these filters." if check_only else "No client matches these filters.")
         else:
-            st.markdown(f"**{len(table):,}** companies")
+            st.markdown(f"**{len(table):,}** clients")
             show_table(table, height=min(38 * (len(table) + 1), 700))
-        st.caption("Every HubSpot company, synced daily, matched to every employer seen in a feed since 29 Sep by "
-                   "Jobiqo ID (the feeds' organisation ID), ATS ID (their old account ID) and name. **To do:** "
-                   "*Keys disagree*: those keys point to different feed employers (Notes say which). *Duplicate*: "
-                   "another company has the same name or ID (Same key as). *Add / Check Jobiqo ID*: it matches a "
-                   "feed employer by name only, so its Jobiqo ID is empty or not one any feed uses. *Customer with "
-                   "no jobs*: nothing in a feed or on Jobiqo now. **Feed jobs:** in the feeds now. **On Jobiqo:** "
-                   "live on the board for its Jobiqo organisation, including jobs posted there directly.")
+        st.caption("Every client in the client registry, read live, with where its jobs are now. A feed employer "
+                   "is the client with its Jobiqo ID. **To check:** *Not active, has jobs*: the registry says it is "
+                   "dormant, merged or dissolved, yet it has jobs, so its status may be out of date. *Active, no "
+                   "jobs*: nothing in a feed or on Jobiqo now, the most recently seen first: is a feed or the "
+                   "mapping broken? **Feed jobs:** in the feeds now. **On Jobiqo:** live on the board for its "
+                   "Jobiqo organisation, including jobs posted there directly. Statuses and IDs are changed in "
+                   "the client registry, not here.")
 
-        st.subheader("Feed employers not in HubSpot")
-        missing = helpers.employers_not_in_hubspot(employers, companies, company_search)
+        st.subheader("Feed employers not in the registry")
+        missing = helpers.employers_not_in_registry(employers, clients, client_search)
         if missing.empty:
-            st.success("Every employer with jobs in a feed matches a HubSpot company.")
+            st.success("Every employer with jobs in a feed is a client in the registry.")
         else:
             show_table(missing, height=min(38 * (len(missing) + 1), 500))
-        st.caption("Employers with jobs in a feed now that no HubSpot company matches by Jobiqo ID, ATS ID or name. "
-                   "Civil Service departments are among them: HubSpot holds no Jobiqo IDs for them.")
+        st.caption("Employers with jobs in a feed now whose Jobiqo ID isn't a client in the registry, and jobs "
+                   "that arrive with no organisation at all.")
+
+        st.subheader("Feed IDs not matching the registry")
+        mismatched = helpers.feed_ids_table(feed_ids, client_search)
+        if mismatched.empty:
+            st.success("Every ATS account in the feeds is mapped in the registry to the organisation the feed uses.")
+        else:
+            show_table(mismatched, height=min(38 * (len(mismatched) + 1), 500))
+        st.caption("Each ATS account in a feed's latest version (the job's old account ID), checked against the "
+                   "registry's mapping: not there, there but still pending, or mapped to a different client than "
+                   "the feed's organisation. Feeds without ATS accounts (Civil Service, Myjobscotland) aren't "
+                   "checked here.")
 
 # --------------------------------------------------------------------------- API usage
 

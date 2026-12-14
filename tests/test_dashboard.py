@@ -210,83 +210,110 @@ def test_duplicates_table_empty_and_unknown_live():
     assert helpers.live_twice(unknown) is None
 
 
-def companies_frame():
-    import numpy as np  # BigQuery's REPEATED columns arrive as numpy arrays
-    base = dict(jobiqo_id=None, ats_org_id=None, lifecycle_stage="customer", match_status="agree", matched_by="jobiqo_id",
-                matched_org_keys=np.array([], dtype=object), feed_name=None, duplicate_on=None,
-                duplicate_ids=np.array([], dtype=object), notes=None, feed_jobs=0, jobiqo_jobs=0,
-                last_in_feed_ts=pd.NaT, jobs_status="in_feeds")
+def clients_frame():
+    base = dict(status="active", status_since=ts(2026, 12, 10, 16, 51), output_feed="JGP ATS", job_boards="jobsgopublic",
+                capture_methods="Ats client", client_ids=None, feeds=None, feed_names=None, feed_jobs=0,
+                feed_jobs_on_jobiqo=None, jobiqo_jobs=0, last_in_feed_ts=None, jobs_status="never_seen")
     return pd.DataFrame([
-        {**base, "hubspot_id": "1", "name": "Sefton Council", "jobiqo_id": "934", "matched_org_keys": np.array(["jgp:934"]),
-         "feed_name": "Sefton Council", "feed_jobs": 29, "jobiqo_jobs": 29},
-        {**base, "hubspot_id": "2", "name": "Kent County Council", "match_status": "conflict", "ats_org_id": "901",
-         "matched_org_keys": np.array(["jgp:300"]), "feed_name": "Medway Council", "feed_jobs": 5,
-         "notes": "name points to Kent County Council"},
-        {**base, "hubspot_id": "3", "name": "Surrey County Council", "match_status": "name_only",
-         "matched_org_keys": np.array(["jgp:100"]), "feed_jobs": 40, "lifecycle_stage": None},
-        {**base, "hubspot_id": "4", "name": "Old Customer Trust", "match_status": "no_match", "jobs_status": "never_seen"},
-        {**base, "hubspot_id": "5", "name": "Sefton Council", "match_status": "name_only", "jobiqo_id": "777",
-         "matched_org_keys": np.array(["jgp:934"]), "duplicate_on": "name", "duplicate_ids": np.array(["1"]),
-         "lifecycle_stage": "opportunity", "feed_jobs": 29},
-        {**base, "hubspot_id": "6", "name": "Lapsed Borough", "jobs_status": "last_seen",
-         "last_in_feed_ts": ts(2026, 10, 12, 9, 0), "matched_org_keys": np.array(["jgp:55"])},
-        {**base, "hubspot_id": "7", "name": "Prospect Ltd", "match_status": "no_match", "jobs_status": "never_seen",
-         "lifecycle_stage": "lead"},
+        {**base, "jobiqo_org_id": 934, "jobiqo_org_name": "Sefton Council", "client_ids": "1201, 1202",
+         "feeds": "JGP ATS feed", "feed_names": "Sefton MBC", "feed_jobs": 29, "feed_jobs_on_jobiqo": 29,
+         "jobiqo_jobs": 30, "jobs_status": "in_feeds"},
+        {**base, "jobiqo_org_id": 4204, "jobiqo_org_name": "HM Prison and Probation Service", "status": "dormant",
+         "capture_methods": "Civil service scrape", "client_ids": "0a1b2c", "feeds": "JGP scrape | Civil Service Jobs UK",
+         "feed_names": "HM Prison and Probation Service", "feed_jobs": 40, "jobiqo_jobs": 40, "jobs_status": "in_feeds"},
+        {**base, "jobiqo_org_id": 501, "jobiqo_org_name": "Lapsed Borough", "jobs_status": "last_seen",
+         "last_in_feed_ts": ts(2026, 12, 1, 6)},
+        {**base, "jobiqo_org_id": 502, "jobiqo_org_name": "Long Gone Trust", "jobs_status": "last_seen",
+         "last_in_feed_ts": ts(2026, 10, 1, 6)},
+        {**base, "jobiqo_org_id": 503, "jobiqo_org_name": "Never Posted Ltd"},
+        {**base, "jobiqo_org_id": 504, "jobiqo_org_name": "Direct Poster", "jobiqo_jobs": 2, "jobs_status": "jobiqo_only"},
+        {**base, "jobiqo_org_id": 505, "jobiqo_org_name": "Quiet Council", "status": "dormant"},
+        {**base, "jobiqo_org_id": 506, "jobiqo_org_name": "Old Merged Trust", "status": "merged"},
+        {**base, "jobiqo_org_id": 507, "jobiqo_org_name": "Wound Up Trust", "status": "dissolved_posting",
+         "feed_jobs": 3, "jobs_status": "in_feeds"},
     ])
 
 
-def test_companies_clean_up_items_come_first_in_order():
-    table = helpers.companies_table(companies_frame())
-    assert list(table["HubSpot ID"]) == ["2", "5", "3", "6", "4", "1", "7"]   # ties: most jobs, then name
-    todo = dict(zip(table["HubSpot ID"], table["To do"]))
-    assert todo == {"2": "Keys disagree", "5": "Duplicate; Check Jobiqo ID", "3": "Add Jobiqo ID",
-                    "4": "Customer with no jobs", "6": "Customer with no jobs", "1": "", "7": ""}
-    row = table.set_index("HubSpot ID").loc["5"]
-    assert (row["Same key as"], row["Stage"], row["Match"]) == ("name: 1", "Opportunity", "🔤 Name only")
-    assert table.set_index("HubSpot ID").loc["6", "Jobs"] == "Not now (last in a feed Mon 12 Oct)"
-    assert table.set_index("HubSpot ID").loc["3", "Stage"] == helpers.NO_STAGE
-    assert helpers.stage_options(companies_frame()) == ["Customer", "Opportunity", "Lead", helpers.NO_STAGE]
+def test_clients_to_check_come_first_in_order():
+    table = helpers.clients_table(clients_frame())
+    assert list(table["Client"][:4]) == ["HM Prison and Probation Service", "Lapsed Borough", "Long Gone Trust",
+                                         "Never Posted Ltd"]          # not active + jobs; active, most recently seen
+    assert list(table["To check"][:4]) == [helpers.NOT_ACTIVE_WITH_JOBS] + [helpers.ACTIVE_NO_JOBS] * 3
+    assert set(table["To check"][4:]) == {""}       # dissolved but still posting, dormant with none: as expected
+    sefton = table[table["Client"] == "Sefton Council"].iloc[0]
+    assert (sefton["Jobiqo ID"], sefton["Status"], sefton["Jobs"], sefton["Feed jobs"], sefton["On Jobiqo"],
+            sefton["Name in feeds"], sefton["Status since"]) == \
+        ("934", "Active", "In a feed", 29, 30, "Sefton MBC", "Thu 10 Dec")
+    assert table[table["Client"] == "Lapsed Borough"].iloc[0]["Jobs"] == "Not now (last in a feed Tue 01 Dec)"
+    hmpps = table[table["Client"] == "HM Prison and Probation Service"].iloc[0]
+    assert hmpps["Name in feeds"] == ""             # same as the registry's name: not repeated
     pa.Table.from_pandas(table)
 
 
-def test_companies_filters_and_search():
-    frame = companies_frame()
-    assert list(helpers.companies_table(frame, cleanup_only=True)["HubSpot ID"]) == ["2", "5", "3", "6", "4"]
-    assert set(helpers.companies_table(frame, stages=["Customer"])["HubSpot ID"]) == {"1", "2", "4", "6"}
-    assert list(helpers.companies_table(frame, matches=["⚠️ Keys disagree"])["HubSpot ID"]) == ["2"]
-    assert set(helpers.companies_table(frame, jobs=["None seen"])["HubSpot ID"]) == {"4", "7"}
-    assert set(helpers.companies_table(frame, search="sefton")["HubSpot ID"]) == {"1", "5"}
-    assert list(helpers.companies_table(frame, search="901")["HubSpot ID"]) == ["2"]     # by ATS ID too
-    assert list(helpers.companies_table(frame, search="medway")["HubSpot ID"]) == ["2"]  # and the feed's name
-    assert helpers.companies_table(pd.DataFrame()).empty
+def test_clients_filters_and_search():
+    frame = clients_frame()
+    ids = lambda table: list(table["Jobiqo ID"])  # noqa: E731
+    assert ids(helpers.clients_table(frame, check_only=True)) == ["4204", "501", "502", "503"]
+    assert set(ids(helpers.clients_table(frame, statuses=["Dormant"]))) == {"4204", "505"}
+    assert ids(helpers.clients_table(frame, jobs=["Only on Jobiqo"])) == ["504"]
+    assert ids(helpers.clients_table(frame, search="sefton mbc")) == ["934"]     # the feed's name
+    assert ids(helpers.clients_table(frame, search="1202")) == ["934"]          # a client ID (ATS account)
+    assert ids(helpers.clients_table(frame, search="4204")) == ["4204"]         # the Jobiqo ID
+    assert helpers.clients_table(pd.DataFrame()).empty
+    assert helpers.client_status_options(frame) == ["Active", "Dormant", "Dissolved, still posting", "Merged"]
 
 
-def employers_for_hubspot():
+def feed_employers_frame():
     return pd.DataFrame([
         dict(org_key="jgp:934", org_name="Sefton Council", label="JGP ATS feed", show=True, jobs_now=29, on_jobiqo=29),
         dict(org_key="cs:4204", org_name="HM Prison and Probation Service", label="JGP scrape | Civil Service Jobs UK",
              show=True, jobs_now=40, on_jobiqo=40),
         dict(org_key="jgp:88", org_name="Unknown Trust", label="JGP ATS feed", show=True, jobs_now=3, on_jobiqo=2),
         dict(org_key="jgp:88", org_name="Unknown Trust", label="JGP scrape", show=True, jobs_now=2, on_jobiqo=None),
+        dict(org_key="none:", org_name="", label="JGP ATS feed", show=True, jobs_now=1, on_jobiqo=0),
         dict(org_key="jgp:99", org_name="Gone Away Council", label="JGP scrape", show=True, jobs_now=0, on_jobiqo=None),
         dict(org_key="jgp:77", org_name="Hidden Feed Org", label="JGP Hidden", show=False, jobs_now=5, on_jobiqo=5),
     ])
 
 
-def test_feed_employers_not_in_hubspot():
-    table = helpers.employers_not_in_hubspot(employers_for_hubspot(), companies_frame())
-    assert list(table["Employer"]) == ["HM Prison and Probation Service", "Unknown Trust"]   # Sefton is matched
-    trust = table.iloc[1]
+def test_feed_employers_not_in_registry():
+    table = helpers.employers_not_in_registry(feed_employers_frame(), clients_frame())
+    assert list(table["Employer"]) == ["Unknown Trust", "(no organisation)"]   # cs:4204 is client 4204
+    trust = table.iloc[0]
     assert (trust["Jobiqo ID"], trust["Feeds"], trust["Jobs now"], trust["On Jobiqo"]) == \
         ("88", "JGP ATS feed, JGP scrape", 5, 2)
-    assert list(helpers.employers_not_in_hubspot(employers_for_hubspot(), companies_frame(), "trust")["Employer"]) == \
+    assert table.iloc[1]["Jobiqo ID"] == helpers.DASH
+    assert list(helpers.employers_not_in_registry(feed_employers_frame(), clients_frame(), "trust")["Employer"]) == \
         ["Unknown Trust"]
     pa.Table.from_pandas(table)
 
 
-def test_companies_totals():
-    totals = helpers.companies_totals(companies_frame(), employers_for_hubspot())
-    assert totals == {"companies": 7, "customers": 4, "customers_no_jobs": 2, "cleanup": 3, "employers_not_in_hubspot": 2}
+def feed_ids_frame():
+    return pd.DataFrame([
+        dict(label="JGP ATS feed", source="jgp_ats_feed.xml", ats_org_id="9001", org_key="jgp:9774", org_name="Parkside Care",
+             jobs=3, registry_jobiqo_org_id=9193, registry_jobiqo_org_name="Parkside Children's Trust",
+             capture_method="Ats client", problem="maps_elsewhere"),
+        dict(label="JGP ATS feed", source="jgp_ats_feed.xml", ats_org_id="9002", org_key="jgp:9012", org_name="New Client",
+             jobs=1, registry_jobiqo_org_id=None, registry_jobiqo_org_name=None, capture_method=None,
+             problem="not_in_registry"),
+    ])
+
+
+def test_feed_ids_table():
+    table = helpers.feed_ids_table(feed_ids_frame())
+    assert list(table["ATS account"]) == ["9001", "9002"]
+    assert list(table["Registry says"]) == ["Parkside Children's Trust (9193)", ""]
+    assert list(table["Employer in the feed"]) == ["Parkside Care (9774)", "New Client (9012)"]
+    assert table.iloc[1]["Problem"] == "Not in the registry"
+    assert list(helpers.feed_ids_table(feed_ids_frame(), search="9002")["ATS account"]) == ["9002"]
+    assert helpers.feed_ids_table(feed_ids_frame().iloc[0:0]).empty
+    pa.Table.from_pandas(table)
+
+
+def test_clients_totals():
+    totals = helpers.clients_totals(clients_frame(), feed_employers_frame(), feed_ids_frame())
+    assert totals == {"active": 5, "active_no_jobs": 3, "not_active_with_jobs": 1, "employers_not_in_registry": 2,
+                      "feed_ids": 2}
 
 
 def new_vacancy_rows():

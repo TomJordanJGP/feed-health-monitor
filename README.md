@@ -4,7 +4,7 @@ An employer-level early-warning view of JGP's job feeds. Every hour it records:
 - whether each feed XML has been rebuilt recently (and how old it is);
 - what changed since the feed's previous version: employers and vacancies added or removed, jobs expired as expected versus removed early;
 - which vacancies aren't reaching Jobiqo;
-- once a day, every HubSpot company and how it matches the feed employers (by Jobiqo ID, ATS ID and name), so a signed company whose jobs are in no feed shows up.
+- every client in the client registry with its status there, so an active client whose jobs are in no feed, or an inactive one that still posts, shows up.
 
 The data lands in BigQuery (`site-monitoring-421401.feed_health`), and a small Streamlit dashboard shows it. Slack alerts come later.
 
@@ -23,22 +23,27 @@ The dashboard reads the production dataset (`feed_health`, written by the collec
 `FEED_HEALTH_DASHBOARD_DATASET=feed_health_dev` is set. `--server.address localhost` keeps a local run off the network.
 
 Feed URLs and keys never go in the repo: locally they come from `.env` (see `.env.example`), in the
-Action from repository secrets (`FEED_MAP_URL`, `JOBIQO_EXPORT_URL`, `FEED_HEALTH_COLLECTOR_KEY`,
-`HUBSPOT_TOKEN`).
+Action from repository secrets (`FEED_MAP_URL`, `JOBIQO_EXPORT_URL`, `FEED_HEALTH_COLLECTOR_KEY`).
 
-## HubSpot companies
+## Clients (from the client registry)
 
-The first collector run after 06:00 UTC each day pulls every HubSpot company (100 per request)
-and replaces the `companies` table; `--force-hubspot` syncs on demand. Each company is matched to
-the employers seen in the feeds three ways: Jobiqo ID (the feeds' `organization_id`, or Civil
-Service's `jobiqo_id`), ATS ID (`old_account_id`) and tidied name. `match_status` is `agree`,
-`conflict` (keys found different employers), `name_only` or `no_match`, and `duplicate_on` lists
-keys another company shares. `v_companies` adds where each company's jobs are now: in a feed,
-only on Jobiqo, last seen in a feed on a date, or never seen. A HubSpot failure never fails the
-run: it's recorded on the `hubspot` row of `checks`, whose age is the time since the last
-successful sync. The run log is public, so it prints counts only. The dashboard's Companies tab
-lists the HubSpot clean-up first (keys that disagree, duplicates, missing Jobiqo IDs, customers with
-no jobs), then the feed employers no HubSpot company matches.
+The client registry (BigQuery dataset `client_registry`, or `REGISTRY_DATASET`) is the list of
+clients: one per Jobiqo organisation, with a status people set there (active, new, dormant,
+merged, dissolved, dissolved but still posting), and the mapping from each source ID (ATS account,
+Civil Service code) to a Jobiqo ID. The monitor only reads it: both service accounts have Data
+Viewer on it. Two views read it live, so a change there shows on the next page load:
+
+- `v_clients`: one row per client and where its jobs are now: in a feed (a feed employer is the
+  client whose Jobiqo ID is its org key's number), only on Jobiqo (an export organisation counts
+  through the feed employer it is linked to, or by name when linked to none), last seen in a feed
+  on a date, or never seen.
+- `v_feed_ids`: ATS accounts in the feeds' latest versions that the registry's mapping doesn't
+  have, has pending, or maps to another organisation than the feed's.
+
+The dashboard's Clients tab lists the clients whose jobs contradict their status first (not active
+but with jobs; active with none, most recently seen first), then the feed employers that aren't
+clients and the feed IDs that don't match. HubSpot was the source until 14 Dec 2026; its old
+status rows (scope `hubspot`) remain in `checks`.
 
 ## New vacancies per day
 
@@ -112,8 +117,6 @@ Staleness thresholds (orange / red hours) are set in `defaults` and can be overr
 | `feed_health/feeds.py` | Conditional HTTP fetches, XML parsing, normalisers, content hash |
 | `feed_health/logic.py` | Pure logic: version diff, gone-job classification, cross-feed matching, summaries |
 | `feed_health/pipeline.py` | One run's results from the fetched feeds (pure, so tests replay it) |
-| `feed_health/hubspot.py` | HubSpot company list (paged, with retries) |
-| `feed_health/companies.py` | Pure matching of HubSpot companies to feed employers |
 | `feed_health/store.py` | BigQuery tables, views, reads and load-job writes |
 | `feed_health/collect.py` | The collector run (`python -m feed_health.collect`) |
 | `feed_health/setup.py` | Creates the datasets, grants access, creates tables and views |
